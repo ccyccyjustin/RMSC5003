@@ -1,4 +1,13 @@
 import pandas as pd
+import os
+import utils as ut
+import pandas_market_calendars as mcal
+cfg = ut.load_yml(os.path.dirname(__file__) + '/../config.yml')
+
+CAL = mcal.get_calendar(cfg['CALENDAR']['EXCHANGE'])
+TRADING_DAYS = CAL.valid_days(
+    start_date=cfg['CALENDAR']['START_DATE'], end_date=cfg['CALENDAR']['END_DATE']
+)
 
 def cache_datasets():
     sheets_dict = pd.read_excel('../data/bloomberg_data.xlsx', sheet_name=None, index_col=0)
@@ -19,5 +28,50 @@ def cache_datasets():
         df.index = pd.to_datetime(df.index)
         df.to_csv(f'../data/raw/{name}.csv')
 
+def reindex_df(df):
+    df.index = pd.to_datetime(df.index)
+    df = df.asfreq('D').ffill(limit=5)
+    trading_days = TRADING_DAYS.tz_localize(None)
+
+    df_reindexed = df.reindex(trading_days)
+    future_date = df_reindexed.bfill().isna().all(axis=1)
+    df_reindexed = df_reindexed.loc[~future_date, :]
+    return df_reindexed
+
+def resolve_sec(col_name: str, dataset_map=cfg['SECS_DATASET_MAP'], direction_map=cfg['DIRECTION']):
+    """Resolves any column name to its underlying currency and net directional multiplier.
+
+    Direction Logic:
+    - Standard quote convention direction is defined by direction_map[ccy].
+    - If a currency pair is quoted in reverse (e.g. 'USDEUR' vs 'EUR' / 'EURUSD',
+    or 'JPYUSD' vs 'USDJPY'), the direction is flipped by -1.0.
+    """
+
+    for ccy, tickers in dataset_map.items():
+        # 1. Direct match with mapped tickers
+        if any(t in col_name for t in tickers):
+            base_dir = direction_map[ccy]  # USDCCY or CCYUSD?
+            # 2. Check for explicit 6-letter currency pair flip
+            if f'USD{ccy}' in col_name and (base_dir < 0):
+                ccy = f'USD{ccy}'
+            if f'{ccy}USD' in col_name and (base_dir > 0):
+                ccy = f'{ccy}USD'
+            return ccy
+    return col_name
+
+def clean_datasets(filenames):
+    for f in filenames:
+        df = pd.read_csv(f'../data/raw/{f}.csv', index_col=0)
+        df = reindex_df(df)
+        if f == 'USDSpot':
+            continue
+        if f != 'Liquidity':
+            df = df.rename(columns=resolve_sec)
+        df.to_csv(f'../data/processed/{f}.csv')
+
 if __name__ == '__main__':
+    from pathlib import Path
     cache_datasets()
+    raw_data_folder = Path('../data/raw')
+    filenames = [f.stem for f in raw_data_folder.glob('*.csv')]
+    clean_datasets(filenames)
