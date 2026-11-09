@@ -10,23 +10,32 @@ TRADING_DAYS = CAL.valid_days(
 )
 
 def cache_datasets():
-    sheets_dict = pd.read_excel('../data/bloomberg_data.xlsx', sheet_name=None, index_col=0)
-    for name, df in sheets_dict.items():
-        is_wide_format = 'date' in df.index[0].lower()
-        if is_wide_format:
-            df = df.iloc[1:]
-        else:
-            df = df.reset_index()
-            cols = df.columns
-            id = cols[cols.str.lower().isin(['id', 'sec'])]
-            date = cols[cols.str.lower().str.contains('date')]
-            val = cols[cols.str.lower().str.contains('value')]
-            assert max(len(id), len(date), len(val)) == 1
-            df = df.pivot(index=date[0], columns=id[0], values=val[0])
+    df_dict = {}
+    years = ['1986_2006', '2006_2026']
+    for i, year in enumerate(years):
+        sheets_dict = pd.read_excel(f'../data/bloomberg_data_{year}.xlsx', sheet_name=None, index_col=0)
+        for name, df in sheets_dict.items():
+            is_wide_format = 'date' in df.index[0].lower()
+            if is_wide_format:
+                df = df.iloc[1:]
+            else:
+                df = df.reset_index()
+                cols = df.columns
+                id = cols[cols.str.lower().isin(['id', 'sec'])]
+                date = cols[cols.str.lower().str.contains('date')]
+                val = cols[cols.str.lower().str.contains('value')]
+                assert max(len(id), len(date), len(val)) == 1
+                df = df.pivot(index=date[0], columns=id[0], values=val[0])
 
-        df.index.name = 'Date'
-        df.index = pd.to_datetime(df.index)
-        df.to_csv(f'../data/raw/{name}.csv')
+            df.index.name = 'Date'
+            df.index = pd.to_datetime(df.index)
+
+            if name not in df_dict:
+                df_dict[name] = df
+            else:
+                df_dict[name] = df_dict[name].combine_first(df)
+            if i == len(years) - 1:
+                df_dict[name].to_csv(f'../data/raw/{name}.csv')
 
 def reindex_df(df):
     df.index = pd.to_datetime(df.index)
