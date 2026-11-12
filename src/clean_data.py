@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 import os
 import utils as ut
@@ -8,6 +9,7 @@ CAL = mcal.get_calendar(cfg['CALENDAR']['EXCHANGE'])
 TRADING_DAYS = CAL.valid_days(
     start_date=cfg['CALENDAR']['START_DATE'], end_date=cfg['CALENDAR']['END_DATE']
 )
+DATASET_MAP = pd.read_csv('../data/dataset_mapping.csv', index_col=0)
 
 def cache_datasets():
     df_dict = {}
@@ -47,7 +49,7 @@ def reindex_df(df):
     df_reindexed = df_reindexed.loc[~future_date, :]
     return df_reindexed
 
-def resolve_sec(col_name: str, dataset_map=cfg['SECS_DATASET_MAP'], direction_map=cfg['DIRECTION']):
+def resolve_sec(col_name: str, dataset_map, direction_map=cfg['DIRECTION']):
     """Resolves any column name to its underlying currency and net directional multiplier.
 
     Direction Logic:
@@ -58,7 +60,10 @@ def resolve_sec(col_name: str, dataset_map=cfg['SECS_DATASET_MAP'], direction_ma
 
     for ccy, tickers in dataset_map.items():
         # 1. Direct match with mapped tickers
-        if any(t in col_name for t in tickers):
+        if not isinstance(tickers, str):
+            continue
+
+        if tickers in col_name:
             base_dir = direction_map[ccy]  # USDCCY or CCYUSD?
             # 2. Check for explicit 6-letter currency pair flip
             if f'USD{ccy}' in col_name and (base_dir < 0):
@@ -75,7 +80,7 @@ def clean_datasets(filenames):
         if f == 'USDSpot':
             continue
         if f != 'Liquidity':
-            df = df.rename(columns=resolve_sec)
+            df = df.rename(columns=lambda s: resolve_sec(s, DATASET_MAP.loc[f])) #df.rename(columns=resolve_sec, dataset_map=DATASET_MAP.loc[f])
         df.to_csv(f'../data/processed/{f}.csv')
 
 if __name__ == '__main__':
