@@ -3,6 +3,8 @@ import pandas as pd
 import os
 import utils as ut
 import pandas_market_calendars as mcal
+import plot
+
 cfg = ut.load_yml(os.path.dirname(__file__) + '/../config.yml')
 
 CAL = mcal.get_calendar(cfg['CALENDAR']['EXCHANGE'])
@@ -41,7 +43,7 @@ def cache_datasets():
 
 def reindex_df(df):
     df.index = pd.to_datetime(df.index)
-    df = df.asfreq('D').ffill(limit=5)
+    df = df.asfreq('D')#.ffill(limit=5)
     trading_days = TRADING_DAYS.tz_localize(None)
 
     df_reindexed = df.reindex(trading_days)
@@ -80,8 +82,25 @@ def clean_datasets(filenames):
         if f == 'USDSpot':
             continue
         if f != 'Liquidity':
-            df = df.rename(columns=lambda s: resolve_sec(s, DATASET_MAP.loc[f])) #df.rename(columns=resolve_sec, dataset_map=DATASET_MAP.loc[f])
+            df = df.rename(columns=lambda s: resolve_sec(s, DATASET_MAP.loc[f]))
         df.to_csv(f'../data/processed/{f}.csv')
+
+
+def freq_check(df, **kwargs):
+    orig_count = df.groupby(df.index.year).count()
+    ffill_count = df.ffill(limit=260).groupby(df.index.year).count()
+    freq_check = orig_count / ffill_count
+    plot.heatmap(freq_check, vmin=-1, vmax=1, **kwargs)
+
+
+def ffill_by_sec(df, ffill_limit_by_sec):
+    for col in df.columns:
+        if col in ffill_limit_by_sec:
+            df[col] = df[col].ffill(limit=ffill_limit_by_sec[col])
+        else:
+            df[col] = df[col].ffill(limit=ffill_limit_by_sec['DEFAULT'])
+    return df
+
 
 if __name__ == '__main__':
     from pathlib import Path

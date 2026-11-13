@@ -6,13 +6,23 @@ from scipy.spatial.distance import squareform
 
 CMAP = sns.diverging_palette(20, 220, as_cmap=True)
 
-def heatmap(df, figsize=(10, 5), title=None, annot=True, **kwargs):
-    fig, ax = plt.subplots(figsize=figsize)
-    fig.suptitle(title, y=1)
-    sns.heatmap(df, annot=annot, cmap=CMAP, ax=ax, cbar=False, **kwargs)
-    plt.yticks(rotation=0)
-    plt.tight_layout()
-    plt.show()
+def heatmap(df, figsize=(10, 5), title=None, annot=True, ax=None, cbar=False, **kwargs):
+    standalone = ax is None
+    if standalone:
+        fig, ax = plt.subplots(figsize=figsize)
+        if title is not None:
+            fig.suptitle(title, y=1)
+    elif title is not None:
+        ax.set_title(title, fontweight='bold')
+
+    sns.heatmap(df, annot=annot, cmap=CMAP, ax=ax, cbar=cbar, **kwargs)
+    ax.tick_params(axis='y', rotation=0)
+
+    if standalone:
+        plt.tight_layout()
+        plt.show()
+    return ax
+
 
 def corr_map(corr, cluster=True, method='complete', title=None, dist_mat=None, **kwargs):
     def is_diag(X):
@@ -34,3 +44,22 @@ def corr_map(corr, cluster=True, method='complete', title=None, dist_mat=None, *
     if title is not None:
         g.ax_col_dendrogram.set_title(title)
     return g
+
+
+def subplot_dict(d, ncols=3, kind='line'):
+    n_plot = len(d)
+
+    # 3. Initialize Matplotlib subplots dynamically
+    nrows = int(np.ceil(n_plot / 3))
+    fig, axes = plt.subplots(nrows=nrows, ncols=ncols, figsize=(5 * ncols, 2 * nrows))
+
+    for i, (key, df) in enumerate(d.items()):
+        ax = axes[i // ncols][i % ncols]
+        df.plot(ax=ax, label=key, kind=kind)
+        ax.set_title(f"{key}")
+        leg = ax.get_legend()
+        if leg is not None:
+            leg.remove()
+
+    plt.tight_layout()
+    plt.show()
