@@ -330,6 +330,174 @@ def plot_indicator_decomp(
   return
 
 
+import pandas as pd
+from scipy import stats
+
+
+def get_ewm_weights(
+    span: int,
+    backward: bool = True,
+) -> np.ndarray:
+  """Computes exponentially weighted moving average (EWM) weights over `horizon` steps.
+
+  Parameters
+  ----------
+  horizon : int
+      Number of forward steps H (k = 0, 1, ..., H - 1).
+  reverse : bool
+      If False (default), weights decay forward from t: w_k = (1 - alpha)^k.
+      If True, weights grow toward t + H - 1: w_k = (1 - alpha)^(H - 1 - k).
+  """
+  if span < 1:
+    raise ValueError('span must be >= 1')
+
+  alpha = 2.0 / (span + 1.0)
+  exponents = np.arange(span)
+  if backward:
+      exponents = exponents[::-1]
+  w = (1.0 - alpha) ** exponents
+  w = w / w.sum()
+  return w
+
+
+def _to_2d_dataframe(
+    arr: pd.DataFrame | pd.Series | np.ndarray, default_prefix: str = 'col'
+) -> pd.DataFrame:
+  """Normalizes a Series, DataFrame, or 1D/2D ndarray into a 2D DataFrame."""
+  if isinstance(arr, pd.DataFrame):
+    return arr.copy()
+  if isinstance(arr, pd.Series):
+    col_name = arr.name if arr.name is not None else f'{default_prefix}_0'
+    return arr.to_frame(name=col_name)
+  if isinstance(arr, np.ndarray):
+    if arr.ndim == 1:
+      return pd.DataFrame(arr, columns=[f'{default_prefix}_0'])
+    if arr.ndim == 2:
+      cols = [f'{default_prefix}_{i}' for i in range(arr.shape[1])]
+      return pd.DataFrame(arr, columns=cols)
+    raise ValueError(f'Expected 1D or 2D array, got {arr.ndim}D')
+  raise TypeError(f'Unsupported input type: {type(arr)}')
+
+
+def ts_forward_corr(
+    x: pd.DataFrame | pd.Series | np.ndarray,
+    y: pd.DataFrame | pd.Series | np.ndarray,
+    horizon: int = 10,
+    weights: str | np.ndarray | list | None = 'ewm',
+    min_obs: int = 50,
+) -> pd.DataFrame:
+  """Phase-invariant forward correlation between x_{t-1} and weighted y_{t:t+horizon-1}.
+
+  Supports pd.DataFrame, pd.Series, and 1D/2D np.ndarray inputs (including broadcasting
+  a 1D predictor x across multiple target columns in y).
+
+  Parameters
+  ----------
+  x : pd.DataFrame, pd.Series, or np.ndarray
+      Predictor series/matrix (x_{t-1} predicts y_{t:t+horizon-1}).
+  y : pd.DataFrame, pd.Series, or np.ndarray
+      1-day target return series/matrix.
+  horizon : int
+      Forward aggregation window H (default 10 trading days).
+  weights : {'ewm', 'equal', None} or array-like of length H
+      - None or 'equal': equal weights 1 / H across k = 0..H-1.
+      - 'ewm': calls `get_ewm_weights(horizon=horizon, span=horizon)`.
+      - array-like: custom weights of length H.
+  kernel : {'hansen_hodrick', 'newey_west'}
+      HAC kernel for overlapping-horizon autocorrelation up to lag H - 1.
+  """
+  if weights is None:
+    w = np.ones(horizon, dtype=float) / horizon
+  elif isinstance(weights, str) and weights.lower() == 'ewm':
+    w = get_ewm_weights(span=horizon, backward=False)
+  else:
+    w = np.asarray(weights, dtype=float)
+    if w.ndim != 1 or len(w) != horizon:
+      raise ValueError(
+          f"weights must be 'ewm', None, or 1D array of length {horizon}"
+      )
+
+  x_df = _to_2d_dataframe(x, default_prefix='x')
+  y_df = _to_2d_dataframe(y, default_prefix='y')
+
+  # Pair columns: broadcast 1D x across all columns of y, or align matching columns
+  if x_df.shape[1] == 1 and y_df.shape[1] >= 1:
+    x_single = x_df.iloc[:, 0]
+    pairs = [(col, x_single, y_df[col]) for col in y_df.columns]
+  elif isinstance(x, pd.DataFrame) and isinstance(y, pd.DataFrame):
+    common_cols = [c for c in y_df.columns if c in x_df.columns]
+    if not common_cols:
+      raise ValueError(
+          'No overlapping column names found between DataFrames x and y.'
+      )
+    pairs = [(col, x_df[col], y_df[col]) for col in common_cols]
+  else:
+    if x_df.shape[1] != y_df.shape[1]:
+      raise ValueError(
+          f'Column count mismatch: x has {x_df.shape[1]} cols, y has'
+          f' {y_df.shape[1]} cols.'
+      )
+    pairs = [
+        (y_df.columns[i], x_df.iloc[:, i], y_df.iloc[:, i])
+        for i in range(y_df.shape[1])
+    ]
+
+  records = []
+  for name, x_s, y_s in pairs:
+    if not x_s.index.equals(y_s.index):
+      aligned = pd.concat([x_s.rename('x'), y_s.rename('y')], axis=1)
+      x_s = aligned['x']
+      y_s = aligned['y']
+
+    y_fwd = sum(w[k] * y_s.shift(-k) for k in range(horizon))
+
+    joint = pd.DataFrame({'x': x_s, 'y_fwd': y_fwd}).dropna()
+    n = len(joint)
+    if n < max(min_obs, horizon * 2):
+      records.append({'Series': name, 'N_obs': n})
+      continue
+
+    n_eff = n / horizon
+    xv = joint['x'].values
+    yv = joint['y_fwd'].values
+    xz = (xv - xv.mean()) / xv.std(ddof=1)
+    yz = (yv - yv.mean()) / yv.std(ddof=1)
+
+    # 1. Overlapping (phase-averaged) correlation
+    r_hat = float(np.mean(xz * yz))
+
+    # 2. HAC t-stat (Hansen-Hodrick or Newey-West with lag = H - 1)
+    g = xz * (yz - r_hat * xz)
+    gamma_0 = np.mean(g**2)
+    lrv = gamma_0
+    for lag in range(1, horizon):
+      gamma_l = np.mean(g[lag:] * g[:-lag])
+      lrv += 2.0 * gamma_l
+
+    se_hac = np.sqrt(max(lrv, 1e-12) / n)
+    t_hac = r_hat / se_hac
+    p_hac = 2.0 * (1.0 - stats.t.cdf(abs(t_hac), df=max(n_eff - 2, 1)))
+
+    # 4. Effective sample size N_eff = N / H t-stat
+    records.append({
+        'Series': name,
+        'corr': round(r_hat, 4),
+        'N_obs': int(n),
+        'N_eff': round(n_eff, 1),
+        't_stat': round(float(t_hac), 3),
+        'p_val': round(float(p_hac), 4),
+    })
+
+  res_df = pd.DataFrame(records).set_index('Series')
+  if len(res_df) > 1 and 'corr' in res_df.columns:
+    valid_r = res_df['corr'].dropna()
+    if len(valid_r) > 1:
+      mean_row = res_df.mean(numeric_only=True).round(4)
+      mean_row['N_obs'] = int(res_df['N_obs'].mean())
+      res_df.loc['CrossSec_Mean'] = mean_row
+  return res_df
+
+
 def cross_sectional_indicator_correlation(
     indicators_dict: dict[str, pd.DataFrame],
     currencies: list[str],
@@ -403,3 +571,28 @@ def lead_lag_fx_correlation(
       / np.sqrt(res_df.drop('G10_Mean').notna().sum())
   )
   return res_df.round(4)
+
+if __name__ == '__main__':
+    def shift(arr, num, fill_value=0):
+        if num > 0:
+            return np.concatenate((np.full(num, fill_value), arr[:-num]))
+        elif num == 0:
+            return arr
+        else:
+            return np.concatenate((arr[-num:], np.full(-num, fill_value)))
+
+    rho = 0.05
+    x = np.random.normal(size=30000)
+    z = np.random.normal(size=30000)
+    y = shift(x, 1, fill_value=0) * rho + np.sqrt(1 - rho ** 2) * z
+
+    hi = pd.DataFrame({'x': x, 'y': y})
+    # hi['x'].shift(1).corr(hi['y']) # match np.corrcoef(shift(x, 1), y)
+
+    fwd_win = 10
+    # r1 = ts_forward_corr(hi['x'].shift(1), hi['y'], horizon=fwd_win)
+
+    weights = 'ewm' #'ewm'
+    shift_corrs = {i: ts_forward_corr(shift(x,i), y, weights=weights, horizon=fwd_win) for i in range(-10, 10)}
+    shift_corrs = pd.concat(shift_corrs)
+    print(shift_corrs)
