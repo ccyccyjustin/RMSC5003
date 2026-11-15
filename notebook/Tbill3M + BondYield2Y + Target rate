@@ -605,9 +605,7 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 from statsmodels.tsa.seasonal import seasonal_decompose
 
-# ==========================================
 # 1. Term Structure & Policy Rate UIP Test
-# ==========================================
 
 horizons = [21, 63, 126, 252]  # Corresponding to 1M, 3M, 6M, 12M trading days
 uip_results = []
@@ -650,9 +648,7 @@ print("=== Term Structure & Policy Rate UIP Test Results ===")
 display(df_uip_summary)
 
 
-# ==========================================
 # 2. Actual Carry & ImpCarry3M Skewness Analysis
-# ==========================================
 
 # Construct ImpCarry3M using ForwardRate3M and Spot if available
 if 'ForwardRate3M' in df_dict and 'Spot' in df_dict:
@@ -700,9 +696,8 @@ if plot_data:
     plt.show()
 
 
-# ==========================================
 # 3. Seasonality & Time-Series Co-movement Analysis
-# ==========================================
+
 
 # Seasonal and Trend Decomposition for a single currency ImpCarry3M series
 target_currency = [c for c in imp_carry_3m.columns if c != 'USD'][0]
