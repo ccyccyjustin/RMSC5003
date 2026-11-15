@@ -1,0 +1,750 @@
+"""Causal decomposition, cross-sectional correlation, and lead-lag analysis for G10 FX."""
+
+import numpy as np
+import pandas as pd
+import matplotlib.gridspec as gridspec
+import matplotlib.pyplot as plt
+import plot
+import seaborn as sns
+from statsmodels.stats.diagnostic import acorr_ljungbox
+
+
+def compute_causal_seasonality(
+series: pd.Series,
+season_freq: str = 'month',
+lookback_yr: int = 5,
+min_prior_years: int = 2,
+) -> tuple[pd.Series, pd.DataFrame]:
+"""Zero-lookahead seasonality using ONLY completed prior calendar years (year < t.year)."""
+if season_freq == 'month':
+bucket = series.index.month
+elif season_freq == 'week':
+bucket = series.index.isocalendar().week.astype(int)
+elif season_freq == 'dayofweek':
+bucket = series.index.dayofweek
+else:
+raise ValueError("season_freq must be 'month', 'dayofweek', or 'week'")
+
+df_tmp = pd.DataFrame(
+{'val': series.values, 'year': series.index.year, 'bucket': bucket},
+index=series.index,
+)
+
+yb = (
+df_tmp.groupby(['year', 'bucket'])['val']
+.agg(['sum', 'count'])
+.unstack('bucket')
+)
+valid_years = yb['count'] > 0
+yb_sum = yb['sum'].where(valid_years)
+yb_cnt = yb['count'].where(valid_years)
+
+prior_sum = (
+yb_sum.rolling(lookback_yr, min_periods=min_prior_years).sum().shift(1)
+)
+prior_cnt = (
+yb_cnt.rolling(lookback_yr, min_periods=min_prior_years).sum().shift(1)
+)
+prior_bucket_mean = prior_sum / prior_cnt
+
+annual_offset = prior_bucket_mean.mean(axis=1)
+centered_table = prior_bucket_mean.sub(annual_offset, axis=0)
+
+lookup = centered_table.fillna(0.0).stack()
+lookup.index.names = ['year', 'bucket']
+mapped = df_tmp.set_index(['year', 'bucket']).index.map(lookup)
+daily_seasonal = pd.Series(
+mapped.values, index=series.index, dtype=float
+).fillna(0.0)
+return daily_seasonal, centered_table
+
+
+def decompose_indicator_causal(
+df: pd.DataFrame,
+trend_span: int = 65,
+season_freq: str = 'month',
+season_lookback_yr: int = 5,
+min_prior_years: int = 2,
+acf_lags: int = 22,
+lb_lags: tuple = (5, 22),
+) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+"""Zero-lookahead decomposition into Trend, Seasonality, and Residual."""
+trend_df = pd.DataFrame(index=df.index, columns=df.columns, dtype=float)
+seasonal_df = pd.DataFrame(index=df.index, columns=df.columns, dtype=float)
+resid_df = pd.DataFrame(index=df.index, columns=df.columns, dtype=float)
+diag_records = []
+season_ir_dict = {}
+
+for col in df.columns:
+y = df[col].astype(float)
+if y.notna().sum() < max(trend_span, 40):
+continue
+
+trend = y.ewm(
+span=trend_span, min_periods=max(5, trend_span // 4), adjust=False
+).mean()
+detrended = y - trend
+
+seasonal, centered_table = compute_causal_seasonality(
+detrended,
+season_freq=season_freq,
+lookback_yr=season_lookback_yr,
+min_prior_years=min_prior_years,
+)
+resid = y - trend - seasonal
+
+trend_df[col] = trend
+seasonal_df[col] = seasonal
+resid_df[col] = resid
+
+# Mean / Std of seasonal coefficients per bucket across completed years
+b_mean = centered_table.mean(axis=0)
+b_std = seasonal.std()
+if b_std < 1e-7:
+b_std = np.nan
+season_ir_dict[col] = (b_mean / b_std).fillna(0.0)
+
+valid = pd.concat([y, trend, seasonal, resid], axis=1).dropna()
+valid.columns = ['y', 'T', 'S', 'E']
+var_e = valid['E'].var()
+var_te = (valid['T'] + valid['E']).var()
+var_se = (valid['S'] + valid['E']).var()
+
+trend_strength = max(0.0, 1.0 - var_e / var_te) if var_te > 0 else np.nan
+season_strength = max(0.0, 1.0 - var_e / var_se) if var_se > 0 else np.nan
+
+e_s = valid['E']
+acf_vals = [e_s.autocorr(lag=k) for k in range(1, acf_lags + 1)]
+
+diag_records.append({
+'Series': col,
+'Obs': len(valid),
+'trend_span': trend_span,
+'season_freq': season_freq,
+'Trend_Strength': round(trend_strength, 4),
+'Season_Strength': round(season_strength, 4),
+'ACF_Curve': acf_vals,
+})
+
+diagnostics = pd.DataFrame(diag_records).set_index('Series')
+active_cols = diagnostics.index.tolist()
+season_ir_df = (
+pd.DataFrame(season_ir_dict)[active_cols].T
+if active_cols
+else pd.DataFrame()
+)
+components = {
+'trend': trend_df,
+'seasonal': seasonal_df,
+'residual': resid_df,
+'season_ir': season_ir_df,
+}
+return components, diagnostics
+
+
+def plot_indicator_decomp(
+components, diagnostics, ind_name=None, acf_lags=22, figsize=(20, 10)
+):
+"""Causal decomposition, seasonal consistency heatmap, and residual ACF diagnostics."""
+active_cols = diagnostics.index.tolist()
+trend_df = components['trend']
+seasonal_df = components['seasonal']
+resid_df = components['residual']
+
+trend_span = int(diagnostics['trend_span'].iloc[0])
+season_freq = str(diagnostics['season_freq'].iloc[0])
+
+if season_freq == 'month':
+bucket_labels = {
+1: 'Jan', 2: 'Feb', 3: 'Mar', 4: 'Apr', 5: 'May', 6: 'Jun',
+7: 'Jul', 8: 'Aug', 9: 'Sep', 10: 'Oct', 11: 'Nov', 12: 'Dec',
+}
+elif season_freq == 'dayofweek':
+bucket_labels = {0: 'Mon', 1: 'Tue', 2: 'Wed', 3: 'Thu', 4: 'Fri'}
+elif season_freq == 'week':
+bucket_labels = {w: f'W{w}' for w in range(1, 54)}
+else:
+bucket_labels = {}
+
+fig = plt.figure(figsize=figsize)
+gs = gridspec.GridSpec(2, 3, figure=fig, hspace=0.28, wspace=0.22)
+
+ax_trend = fig.add_subplot(gs[0, 0])
+ax_season = fig.add_subplot(gs[0, 1])
+ax_resid = fig.add_subplot(gs[0, 2])
+ax_heat = fig.add_subplot(gs[1, :2])
+ax_acf = fig.add_subplot(gs[1, 2])
+
+prefix = f'{ind_name}: ' if ind_name else ''
+fig.suptitle(
+f'{prefix}Causal Decomposition & Residual Diagnostics'
+f' (EWMA={trend_span}d, Seasonality={season_freq})',
+fontsize=13,
+fontweight='bold',
+y=0.97,
+)
+
+palette = sns.color_palette('tab10', n_colors=len(active_cols))
+color_map = dict(zip(active_cols, palette))
+
+# --- ROW 1, COL 0: Causal Trend + Annotated Trend Strength ---
+for col in active_cols:
+t_str = diagnostics.loc[col, 'Trend_Strength'] * 100.0
+ax_trend.plot(
+trend_df.index,
+trend_df[col],
+linewidth=1.1,
+alpha=0.9,
+color=color_map[col],
+label=f'{col} ({t_str:.1f}%)',
+)
+mean_t_str = diagnostics['Trend_Strength'].mean() * 100.0
+ax_trend.set_title(
+f'Causal Trend (Mean Strength: {mean_t_str:.1f}%)',
+fontweight='bold',
+)
+ax_trend.set_xlabel('')
+ax_trend.legend(
+title='Asset (Trend Strength)',
+title_fontsize=7.5,
+ncol=3,
+fontsize=7.5,
+loc='upper left',
+frameon=True,
+framealpha=0.88,
+)
+ax_trend.grid(True, alpha=0.3)
+
+# --- ROW 1, COL 1: Causal Seasonality + Annotated Seasonality Strength ---
+for col in active_cols:
+s_str = diagnostics.loc[col, 'Season_Strength'] * 100.0
+ax_season.plot(
+seasonal_df.index,
+seasonal_df[col],
+linewidth=1.0,
+alpha=0.9,
+color=color_map[col],
+label=f'{col} ({s_str:.1f}%)',
+)
+ax_season.axhline(0, color='black', linestyle='--', linewidth=0.7)
+mean_s_str = diagnostics['Season_Strength'].mean() * 100.0
+ax_season.set_title(
+f'Causal Seasonality ({season_freq} | Mean Strength: {mean_s_str:.1f}%)',
+fontweight='bold',
+)
+ax_season.set_xlabel('')
+ax_season.legend(
+title='Asset (Season Strength)',
+title_fontsize=7.5,
+ncol=3,
+fontsize=7.5,
+loc='upper right',
+frameon=True,
+framealpha=0.88,
+)
+ax_season.grid(True, alpha=0.3)
+
+# --- ROW 1, COL 2: Causal Residual ---
+for col in active_cols:
+ax_resid.plot(
+resid_df.index,
+resid_df[col],
+linewidth=0.8,
+alpha=0.85,
+color=color_map[col],
+label=col,
+)
+ax_resid.axhline(0, color='black', linestyle='--', linewidth=0.7)
+ax_resid.set_title('Causal Residual (Innovations)', fontweight='bold')
+ax_resid.set_xlabel('')
+ax_resid.grid(True, alpha=0.3)
+
+# --- ROW 2, COL 0..1 (SPANNED): Seasonal Coefficient Mean / Std Heatmap ---
+heat_df = components['season_ir'].loc[active_cols].copy()
+
+
+heat_df.columns = [bucket_labels.get(b, str(b)) for b in heat_df.columns]
+vmax = max(1.0, float(np.nanmax(np.abs(heat_df.values))))
+show_annot = len(heat_df.columns) <= 15
+
+plot.heatmap(
+heat_df,
+annot=show_annot,
+fmt='.2f',
+center=0,
+vmin=-vmax,
+vmax=vmax,
+cbar=True,
+cbar_kws={'shrink': 0.85, 'label': 'Mean / Std'},
+ax=ax_heat,
+linewidths=0.5,
+annot_kws={'size': 8.5},
+)
+ax_heat.set_title(
+f'Seasonal Coefficient Mean / Std ({season_freq.capitalize()} Buckets)',
+fontweight='bold',
+)
+ax_heat.set_xlabel(f'Seasonality ({season_freq.capitalize()})')
+ax_heat.set_ylabel('FX')
+ax_heat.tick_params(axis='x', rotation=0, labelsize=9)
+ax_heat.tick_params(axis='y', rotation=0, labelsize=9)
+
+# --- ROW 2, COL 2: Residual ACF Curves ---
+for col in active_cols:
+curve = diagnostics.loc[col, 'ACF_Curve'][:acf_lags]
+lags_arr = np.arange(1, len(curve) + 1)
+ax_acf.plot(
+lags_arr,
+curve,
+marker='o',
+markersize=3,
+linewidth=1.3,
+color=color_map[col],
+label=col,
+)
+med_obs = diagnostics['Obs'].median()
+conf_bound = 1.96 / np.sqrt(med_obs)
+lags_full = np.arange(1, acf_lags + 1)
+ax_acf.axhline(0, color='black', linestyle='-', linewidth=0.8)
+ax_acf.axhline(
+conf_bound,
+color='gray',
+linestyle='--',
+linewidth=0.9,
+label='95% WN Band',
+)
+ax_acf.axhline(-conf_bound, color='gray', linestyle='--', linewidth=0.9)
+ax_acf.fill_between(
+lags_full, -conf_bound, conf_bound, color='gray', alpha=0.12
+)
+ax_acf.set_title(
+f'Residual ACF Curves (Lags 1–{acf_lags}d)', fontweight='bold'
+)
+ax_acf.set_xlabel('Lag (Trading Days)')
+ax_acf.set_ylabel('Autocorrelation')
+ax_acf.set_ylim(-0.2, 1.05)
+ax_acf.legend(ncol=3, fontsize=7.5, loc='upper right', frameon=True)
+ax_acf.grid(True, alpha=0.3)
+
+plt.show()
+return
+
+
+import pandas as pd
+from scipy import stats
+
+
+def get_ewm_weights(
+    span: int,
+    backward: bool = True,
+) -> np.ndarray:
+  """Computes exponentially weighted moving average (EWM) weights over `horizon` steps.
+
+  Parameters
+  ----------
+  horizon : int
+      Number of forward steps H (k = 0, 1, ..., H - 1).
+  reverse : bool
+      If False (default), weights decay forward from t: w_k = (1 - alpha)^k.
+      If True, weights grow toward t + H - 1: w_k = (1 - alpha)^(H - 1 - k).
+  """
+  if span < 1:
+    raise ValueError('span must be >= 1')
+
+  alpha = 2.0 / (span + 1.0)
+  exponents = np.arange(span)
+  if backward:
+      exponents = exponents[::-1]
+  w = (1.0 - alpha) ** exponents
+  w = w / w.sum()
+  return w
+
+
+def _to_2d_dataframe(
+    arr: pd.DataFrame | pd.Series | np.ndarray, default_prefix: str = 'col'
+) -> pd.DataFrame:
+  """Normalizes a Series, DataFrame, or 1D/2D ndarray into a 2D DataFrame."""
+  if isinstance(arr, pd.DataFrame):
+    return arr.copy()
+  if isinstance(arr, pd.Series):
+    col_name = arr.name if arr.name is not None else f'{default_prefix}_0'
+    return arr.to_frame(name=col_name)
+  if isinstance(arr, np.ndarray):
+    if arr.ndim == 1:
+      return pd.DataFrame(arr, columns=[f'{default_prefix}_0'])
+    if arr.ndim == 2:
+      cols = [f'{default_prefix}_{i}' for i in range(arr.shape[1])]
+      return pd.DataFrame(arr, columns=cols)
+    raise ValueError(f'Expected 1D or 2D array, got {arr.ndim}D')
+  raise TypeError(f'Unsupported input type: {type(arr)}')
+
+
+def ts_forward_corr(
+    x: pd.DataFrame | pd.Series | np.ndarray,
+    y: pd.DataFrame | pd.Series | np.ndarray,
+    horizon: int = 10,
+    weights: str | np.ndarray | list | None = 'ewm',
+    min_obs: int = 50,
+) -> pd.DataFrame:
+  """Phase-invariant forward correlation between x_{t-1} and weighted y_{t:t+horizon-1}.
+
+  Supports pd.DataFrame, pd.Series, and 1D/2D np.ndarray inputs (including broadcasting
+  a 1D predictor x across multiple target columns in y).
+
+  Parameters
+  ----------
+  x : pd.DataFrame, pd.Series, or np.ndarray
+      Predictor series/matrix (x_{t-1} predicts y_{t:t+horizon-1}).
+  y : pd.DataFrame, pd.Series, or np.ndarray
+      1-day target return series/matrix.
+  horizon : int
+      Forward aggregation window H (default 10 trading days).
+  weights : {'ewm', 'equal', None} or array-like of length H
+      - None or 'equal': equal weights 1 / H across k = 0..H-1.
+      - 'ewm': calls `get_ewm_weights(horizon=horizon, span=horizon)`.
+      - array-like: custom weights of length H.
+  kernel : {'hansen_hodrick', 'newey_west'}
+      HAC kernel for overlapping-horizon autocorrelation up to lag H - 1.
+  """
+  if weights is None:
+    w = np.ones(horizon, dtype=float) / horizon
+  elif isinstance(weights, str) and weights.lower() == 'ewm':
+    w = get_ewm_weights(span=horizon, backward=False)
+  else:
+    w = np.asarray(weights, dtype=float)
+    if w.ndim != 1 or len(w) != horizon:
+      raise ValueError(
+          f"weights must be 'ewm', None, or 1D array of length {horizon}"
+      )
+
+  x_df = _to_2d_dataframe(x, default_prefix='x')
+  y_df = _to_2d_dataframe(y, default_prefix='y')
+
+  # Pair columns: broadcast 1D x across all columns of y, or align matching columns
+  if x_df.shape[1] == 1 and y_df.shape[1] >= 1:
+    x_single = x_df.iloc[:, 0]
+    pairs = [(col, x_single, y_df[col]) for col in y_df.columns]
+  elif isinstance(x, pd.DataFrame) and isinstance(y, pd.DataFrame):
+    common_cols = [c for c in y_df.columns if c in x_df.columns]
+    if not common_cols:
+      raise ValueError(
+          'No overlapping column names found between DataFrames x and y.'
+      )
+    pairs = [(col, x_df[col], y_df[col]) for col in common_cols]
+  else:
+    if x_df.shape[1] != y_df.shape[1]:
+      raise ValueError(
+          f'Column count mismatch: x has {x_df.shape[1]} cols, y has'
+          f' {y_df.shape[1]} cols.'
+      )
+    pairs = [
+        (y_df.columns[i], x_df.iloc[:, i], y_df.iloc[:, i])
+        for i in range(y_df.shape[1])
+    ]
+
+  records = []
+  for name, x_s, y_s in pairs:
+    if not x_s.index.equals(y_s.index):
+      aligned = pd.concat([x_s.rename('x'), y_s.rename('y')], axis=1)
+      x_s = aligned['x']
+      y_s = aligned['y']
+
+    y_fwd = sum(w[k] * y_s.shift(-k) for k in range(horizon))
+
+    joint = pd.DataFrame({'x': x_s, 'y_fwd': y_fwd}).dropna()
+    n = len(joint)
+    if n < max(min_obs, horizon * 2):
+      records.append({'Series': name, 'N_obs': n})
+      continue
+
+    n_eff = n / horizon
+    xv = joint['x'].values
+    yv = joint['y_fwd'].values
+    xz = (xv - xv.mean()) / xv.std(ddof=1)
+    yz = (yv - yv.mean()) / yv.std(ddof=1)
+
+    # 1. Overlapping (phase-averaged) correlation
+    r_hat = float(np.mean(xz * yz))
+
+    # 2. HAC t-stat (Hansen-Hodrick or Newey-West with lag = H - 1)
+    g = xz * (yz - r_hat * xz)
+    gamma_0 = np.mean(g**2)
+    lrv = gamma_0
+    for lag in range(1, horizon):
+      gamma_l = np.mean(g[lag:] * g[:-lag])
+      lrv += 2.0 * gamma_l
+
+    se_hac = np.sqrt(max(lrv, 1e-12) / n)
+    t_hac = r_hat / se_hac
+    p_hac = 2.0 * (1.0 - stats.t.cdf(abs(t_hac), df=max(n_eff - 2, 1)))
+
+    # 4. Effective sample size N_eff = N / H t-stat
+    records.append({
+        'Series': name,
+        'corr': round(r_hat, 4),
+        'N_obs': int(n),
+        'N_eff': round(n_eff, 1),
+        't_stat': round(float(t_hac), 3),
+        'p_val': round(float(p_hac), 4),
+    })
+
+  res_df = pd.DataFrame(records).set_index('Series')
+  if len(res_df) > 1 and 'corr' in res_df.columns:
+    valid_r = res_df['corr'].dropna()
+    if len(valid_r) > 1:
+      mean_row = res_df.mean(numeric_only=True).round(4)
+      mean_row['N_obs'] = int(res_df['N_obs'].mean())
+      res_df.loc['CrossSec_Mean'] = mean_row
+  return res_df
+
+
+def cross_sectional_indicator_correlation(
+indicators_dict: dict[str, pd.DataFrame],
+currencies: list[str],
+use_causal_resid: bool = True,
+trend_span: int = 65,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+"""Computes cross-currency dispersion and pooled cross-indicator correlations."""
+processed_inds = {}
+cross_ccy_summary = []
+
+for ind_name, df in indicators_dict.items():
+cols = [c for c in currencies if c in df.columns]
+sub = df[cols].copy()
+if use_causal_resid:
+comp, _ = decompose_indicator_causal(sub, trend_span=trend_span)
+sub = comp['residual']
+
+z = (sub - sub.rolling(65, min_periods=22).mean()) / sub.rolling(
+260, min_periods=65
+).std()
+processed_inds[ind_name] = z
+
+ccy_corr = z.corr()
+upper_vals = ccy_corr.values[np.triu_indices_from(ccy_corr.values, k=1)]
+upper_vals = upper_vals[~np.isnan(upper_vals)]
+cross_ccy_summary.append({
+'Indicator': ind_name,
+'Active_CCYs': len(cols),
+'Mean_CrossCCY_Corr': (
+round(float(np.mean(upper_vals)), 4) if len(upper_vals) else np.nan
+),
+'Min_CrossCCY_Corr': (
+round(float(np.min(upper_vals)), 4) if len(upper_vals) else np.nan
+),
+'Max_CrossCCY_Corr': (
+round(float(np.max(upper_vals)), 4) if len(upper_vals) else np.nan
+),
+})
+
+panel_df = pd.DataFrame(
+{ind_name: z_df.stack(dropna=False) for ind_name, z_df in processed_inds.items()}
+)
+return pd.DataFrame(cross_ccy_summary).set_index('Indicator'), panel_df.corr()
+
+
+def lead_lag_fx_correlation(
+indicator_df: pd.DataFrame,
+fx_ret_fcy: pd.DataFrame,
+lags: tuple = (-10, -5, -2, -1, 0, 1, 2, 5, 10, 21),
+horizon: int = 5,
+) -> pd.DataFrame:
+"""Computes Corr(X_{i, t - lag}, R_{i, t-horizon -> t}) across currencies."""
+fwd_ret = fx_ret_fcy.rolling(horizon).sum()
+common_cols = [c for c in indicator_df.columns if c in fwd_ret.columns]
+results = {}
+
+for lag in lags:
+lag_corrs = {}
+for ccy in common_cols:
+x_shifted = indicator_df[ccy].shift(lag)
+joint = pd.concat([x_shifted, fwd_ret[ccy]], axis=1).dropna()
+lag_corrs[ccy] = (
+joint.iloc[:, 0].corr(joint.iloc[:, 1]) if len(joint) > 100 else np.nan
+)
+results[f'Lag_{lag:+d}d'] = lag_corrs
+
+res_df = pd.DataFrame(results)
+res_df.loc['G10_Mean'] = res_df.mean()
+res_df.loc['G10_tStat'] = res_df.drop('G10_Mean').mean() / (
+res_df.drop('G10_Mean').std()
+/ np.sqrt(res_df.drop('G10_Mean').notna().sum())
+)
+  return res_df.round(4)
+  return res_df.round(4)
+
+if __name__ == '__main__':
+    def shift(arr, num, fill_value=0):
+        if num > 0:
+            return np.concatenate((np.full(num, fill_value), arr[:-num]))
+        elif num == 0:
+            return arr
+        else:
+            return np.concatenate((arr[-num:], np.full(-num, fill_value)))
+
+    rho = 0.05
+    x = np.random.normal(size=30000)
+    z = np.random.normal(size=30000)
+    y = shift(x, 1, fill_value=0) * rho + np.sqrt(1 - rho ** 2) * z
+
+    hi = pd.DataFrame({'x': x, 'y': y})
+    # hi['x'].shift(1).corr(hi['y']) # match np.corrcoef(shift(x, 1), y)
+
+    fwd_win = 10
+    # r1 = ts_forward_corr(hi['x'].shift(1), hi['y'], horizon=fwd_win)
+
+    weights = 'ewm' #'ewm'
+    shift_corrs = {i: ts_forward_corr(shift(x,i), y, weights=weights, horizon=fwd_win) for i in range(-10, 10)}
+    shift_corrs = pd.concat(shift_corrs)
+    print(shift_corrs)
+
+import pandas as pd
+import numpy as np
+import statsmodels.api as sm
+import seaborn as sns
+import matplotlib.pyplot as plt
+from statsmodels.tsa.seasonal import seasonal_decompose
+
+# ==========================================
+# 1. Term Structure & Policy Rate UIP Test
+# ==========================================
+
+horizons = [21, 63, 126, 252]  # Corresponding to 1M, 3M, 6M, 12M trading days
+uip_results = []
+
+for r_name in ['TargetRate', 'Tbill3M', 'BondYield2Y']:
+    if r_name not in df_dict:
+        continue
+    
+    # Calculate interest rate spread relative to USD benchmark
+    spread_df = df_dict[r_name].sub(df_dict[r_name].get('USD', 0), axis=0)
+    
+    for h in horizons:
+        # Calculate future h-day cumulative FX log returns (rets_u must be direction-adjusted)
+        fwd_fx_ret = rets_u.rolling(h).sum().shift(-h)
+        # Compute forward excess return z = interest rate spread contribution + future exchange rate change
+        z_fwd = (spread_df * (h / 252)) + fwd_fx_ret
+        
+        # Convert to panel format using stack
+        df_reg = pd.DataFrame({
+            'spread': spread_df.stack(),
+            'z_fwd': z_fwd.stack()
+        }).dropna()
+        
+        if len(df_reg) > 30:
+            X = sm.add_constant(df_reg['spread'])
+            model = sm.OLS(df_reg['z_fwd'], X).fit(cov_type='HAC', cov_kwds={'maxlags': h})
+            
+            uip_results.append({
+                'Rate_Type': r_name,
+                'Horizon_Days': h,
+                'Beta': model.params['spread'],
+                'Std_Error': model.bse['spread'],
+                'T_Stat': model.tvalues['spread'],
+                'P_Value': model.pvalues['spread'],
+                'R2': model.rsquared
+            })
+
+df_uip_summary = pd.DataFrame(uip_results)
+print("=== Term Structure & Policy Rate UIP Test Results ===")
+display(df_uip_summary)
+
+
+# ==========================================
+# 2. Actual Carry & ImpCarry3M Skewness Analysis
+# ==========================================
+
+# Construct ImpCarry3M using ForwardRate3M and Spot if available
+if 'ForwardRate3M' in df_dict and 'Spot' in df_dict:
+    imp_carry_3m = (df_dict['ForwardRate3M'] / df_dict['Spot'] - 1) * 4
+else:
+    # Fallback to Tbill3M or TargetRate proxy if forward rate is unavailable
+    imp_carry_3m = df_dict.get('Tbill3M', df_dict.get('TargetRate'))
+
+# Calculate realized daily return skewness using a rolling 63-day window
+rolling_skew = rets_u.rolling(63).skew()
+future_skew = rolling_skew.shift(-63)  # Realized skewness for t+1 quarter
+
+# Panel Regression: ImpCarry3M predicting future skewness (Crash Risk proxy)
+df_skew_reg = pd.DataFrame({
+    'ImpCarry3M': imp_carry_3m.stack(),
+    'Future_Skew': future_skew.stack()
+}).dropna()
+
+if len(df_skew_reg) > 30:
+    X_skew = sm.add_constant(df_skew_reg['ImpCarry3M'])
+    skew_model = sm.OLS(df_skew_reg['Future_Skew'], X_skew).fit(cov_type='HAC', cov_kwds={'maxlags': 63})
+    print("\n=== ImpCarry3M Predicting Future Skewness (Crash Risk) Regression ===")
+    print(skew_model.summary())
+
+# Plot Conditional Kernel Density of Excess Returns by ImpCarry3M Levels
+plt.figure(figsize=(10, 6))
+carry_quantiles = imp_carry_3m.apply(lambda x: pd.qcut(x, 3, labels=['Low Carry', 'Medium Carry', 'High Carry']), axis=1)
+
+plot_data = []
+for col in rets_u.columns:
+    if col in imp_carry_3m.columns:
+        temp = pd.DataFrame({
+            'Return': rets_u[col],
+            'Group': carry_quantiles[col]
+        }).dropna()
+        plot_data.append(temp)
+
+if plot_data:
+    df_plot = pd.concat(plot_data)
+    sns.kdeplot(data=df_plot, x='Return', hue='Group', common_norm=False, palette=['blue', 'green', 'red'])
+    plt.title('Kernel Density of FX Returns Conditioned on ImpCarry3M Levels')
+    plt.xlabel('Exchange Rate Excess Return / Depreciation')
+    plt.ylabel('Density')
+    plt.xlim(-0.1, 0.1)
+    plt.show()
+
+
+# ==========================================
+# 3. Seasonality & Time-Series Co-movement Analysis
+# ==========================================
+
+# Seasonal and Trend Decomposition for a single currency ImpCarry3M series
+target_currency = [c for c in imp_carry_3m.columns if c != 'USD'][0]
+series_to_decomp = imp_carry_3m[target_currency].dropna()
+
+if len(series_to_decomp) > 252:
+    decomposition = seasonal_decompose(series_to_decomp, model='additive', period=252)
+    fig = decomposition.plot()
+    fig.set_size_inches(10, 6)
+    plt.suptitle(f'Seasonal & Trend Decomposition for {target_currency} ImpCarry3M', y=1.02)
+    plt.show()
+
+# Currency Pair Co-movement Test (Correlation vs. Absolute Interest Rate Spread)
+pairwise_rows = []
+currencies = [c for c in rets_u.columns if c in imp_carry_3m.columns]
+window = 63
+dates = rets_u.index[window:]
+
+# Sample cross-sections quarterly to simplify computation
+for d in dates[::21]:
+    sub_rets = rets_u.loc[:d].tail(window)
+    sub_carry = imp_carry_3m.loc[d]
+    
+    corr_matrix = sub_rets[currencies].corr()
+    
+    for i in range(len(currencies)):
+        for j in range(i + 1, len(currencies)):
+            c1, c2 = currencies[i], currencies[j]
+            corr_val = corr_matrix.loc[c1, c2]
+            abs_spread = abs(sub_carry[c1] - sub_carry[c2])
+            
+            pairwise_rows.append({
+                'Date': d,
+                'Pair': f"{c1}-{c2}",
+                'Corr': corr_val,
+                'Abs_Spread': abs_spread
+            })
+
+df_co_movement = pd.DataFrame(pairwise_rows).dropna()
+
+if len(df_co_movement) > 30:
+    X_co = sm.add_constant(df_co_movement['Abs_Spread'])
+    co_model = sm.OLS(df_co_movement['Corr'], X_co).fit(cov_type='HAC', cov_kwds={'maxlags': 4})
+    print("\n=== FX Pairwise Correlation vs. Absolute Interest Rate Spread Regression ===")
+    print(co_model.summary())
