@@ -13,3 +13,8 @@ def create_pair_returns(df, base_ccy=None):
         for col2 in cols_sort[i+1:]:
             df_pairs[f'{col1}{col2}'] = df2[col1] - df2[col2]
     return df_pairs
+
+def macd(df, win):
+    fast = df.rolling(win, min_periods=win//3).mean()
+    slow = df.rolling(win * 3, min_periods=win).mean()
+    return fast - slow
