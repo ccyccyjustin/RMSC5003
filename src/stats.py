@@ -47,15 +47,15 @@ def compute_causal_seasonality(
   )
   prior_bucket_mean = prior_sum / prior_cnt
 
-  annual_offset = prior_bucket_mean.mean(axis=1)
+  annual_offset = prior_bucket_mean.mean(axis=1) # The mean across buckets in one calendar year
   centered_table = prior_bucket_mean.sub(annual_offset, axis=0)
 
-  lookup = centered_table.fillna(0.0).stack()
+  lookup = centered_table.stack()
   lookup.index.names = ['year', 'bucket']
   mapped = df_tmp.set_index(['year', 'bucket']).index.map(lookup)
   daily_seasonal = pd.Series(
       mapped.values, index=series.index, dtype=float
-  ).fillna(0.0)
+  )
   return daily_seasonal, centered_table
 
 
@@ -67,6 +67,7 @@ def decompose_indicator_causal(
     min_prior_years: int = 2,
     acf_lags: int = 22,
     lb_lags: tuple = (5, 22),
+    ffill_limit: int = 5
 ) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
   """Zero-lookahead decomposition into Trend, Seasonality, and Residual."""
   trend_df = pd.DataFrame(index=df.index, columns=df.columns, dtype=float)
@@ -80,9 +81,11 @@ def decompose_indicator_causal(
     if y.notna().sum() < max(trend_span, 40):
       continue
 
+    has_data = y.ffill(limit=ffill_limit).notna()
     trend = y.ewm(
         span=trend_span, min_periods=max(5, trend_span // 4), adjust=False
     ).mean()
+    trend = trend.where(has_data)
     detrended = y - trend
 
     seasonal, centered_table = compute_causal_seasonality(
@@ -217,10 +220,11 @@ def plot_indicator_decomp(
 
   # --- ROW 1, COL 1: Causal Seasonality + Annotated Seasonality Strength ---
   for col in active_cols:
+    seasonal_df_frq = seasonal_df.resample('ME').mean()
     s_str = diagnostics.loc[col, 'Season_Strength'] * 100.0
     ax_season.plot(
-        seasonal_df.index,
-        seasonal_df[col],
+        seasonal_df_frq.index,
+        seasonal_df_frq[col],
         linewidth=1.0,
         alpha=0.9,
         color=color_map[col],
