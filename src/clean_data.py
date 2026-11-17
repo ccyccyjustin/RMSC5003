@@ -105,6 +105,5 @@ def ffill_by_sec(df, ffill_limit_by_sec):
 if __name__ == '__main__':
     from pathlib import Path
     cache_datasets()
-    raw_data_folder = Path('../data/raw')
-    filenames = [f.stem for f in raw_data_folder.glob('*.csv')]
+    filenames = list(DATASET_MAP.index)
     clean_datasets(filenames)
