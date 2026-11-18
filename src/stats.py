@@ -713,6 +713,29 @@ def lead_lag_fx_correlation(
   )
   return res_df.round(4)
 
+
+def cross_correlation(df, ind_name='', n_year=None, min_count_pct=0.25, **kwargs):
+    df = df.dropna(how='all')
+    df_mean = df.rolling(520, min_periods=260).mean()
+    df_vol = df.rolling(520, min_periods=260).std()
+    df_norm = (df - df_mean) / df_vol
+
+    dist_mat_full_sample = 1 - df_norm.corr().abs()
+
+    if n_year is not None:
+        df_dict = {f'{k}-{k + n_year - 1}': v for k, v in df_norm.groupby(df_norm.index.year // n_year * n_year)}
+    else:
+        df_dict = {'Full Sample': df_norm}
+
+    for k, v in df_dict.items():
+        good_cols = v.notna().mean() > min_count_pct
+        v_good = v.loc[:, good_cols]
+        sample_size = len(v_good)
+        corr = v_good.corr()
+        plot.corr_map(corr, dist_mat=dist_mat_full_sample.loc[good_cols, good_cols],
+                      title=f'Correlation of {ind_name} ({k}), obs={sample_size}', center=0,
+                      **kwargs)
+
 if __name__ == '__main__':
     def shift(arr, num, fill_value=0):
         if num > 0:
