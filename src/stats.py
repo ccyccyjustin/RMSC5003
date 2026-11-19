@@ -146,192 +146,164 @@ def decompose_indicator_causal(
 
 
 def plot_indicator_decomp(
-    components, diagnostics, ind_name=None, acf_lags=22, figsize=(20, 10)
-):
-  """Causal decomposition, seasonal consistency heatmap, and residual ACF diagnostics."""
-  active_cols = diagnostics.index.tolist()
-  trend_df = components['trend']
-  seasonal_df = components['seasonal']
-  resid_df = components['residual']
+    components: dict[str, pd.DataFrame],
+    diagnostics: pd.DataFrame,
+    ind_name: str | None = None,
+    acf_lags: int = 22,
+    figsize: tuple[float, float] = (20, 10),
+) -> None:
+    """Plots a 2x3 dashboard of causal components, seasonal consistency heatmap, and residual ACFs."""
+    active_cols = diagnostics.index.tolist()
+    trend_df = components['trend']
+    seasonal_df = components['seasonal']
+    resid_df = components['residual']
 
-  trend_span = int(diagnostics['trend_span'].iloc[0])
-  season_freq = str(diagnostics['season_freq'].iloc[0])
+    trend_span = int(diagnostics['trend_span'].iloc[0])
+    season_freq = str(diagnostics['season_freq'].iloc[0])
+    bucket_labels = plot._BUCKET_LABELS.get(season_freq, {})
 
-  if season_freq == 'month':
-    bucket_labels = {
-        1: 'Jan', 2: 'Feb', 3: 'Mar', 4: 'Apr', 5: 'May', 6: 'Jun',
-        7: 'Jul', 8: 'Aug', 9: 'Sep', 10: 'Oct', 11: 'Nov', 12: 'Dec',
-    }
-  elif season_freq == 'dayofweek':
-    bucket_labels = {0: 'Mon', 1: 'Tue', 2: 'Wed', 3: 'Thu', 4: 'Fri'}
-  elif season_freq == 'week':
-    bucket_labels = {w: f'W{w}' for w in range(1, 54)}
-  else:
-    bucket_labels = {}
+    fig = plt.figure(figsize=figsize)
+    gs = gridspec.GridSpec(2, 3, figure=fig, hspace=0.28, wspace=0.22)
 
-  fig = plt.figure(figsize=figsize)
-  gs = gridspec.GridSpec(2, 3, figure=fig, hspace=0.28, wspace=0.22)
+    ax_trend = fig.add_subplot(gs[0, 0])
+    ax_season = fig.add_subplot(gs[0, 1])
+    ax_resid = fig.add_subplot(gs[0, 2])
+    ax_heat = fig.add_subplot(gs[1, :2])
+    ax_acf = fig.add_subplot(gs[1, 2])
 
-  ax_trend = fig.add_subplot(gs[0, 0])
-  ax_season = fig.add_subplot(gs[0, 1])
-  ax_resid = fig.add_subplot(gs[0, 2])
-  ax_heat = fig.add_subplot(gs[1, :2])
-  ax_acf = fig.add_subplot(gs[1, 2])
-
-  prefix = f'{ind_name}: ' if ind_name else ''
-  fig.suptitle(
-      f'{prefix}Causal Decomposition & Residual Diagnostics'
-      f' (EWMA={trend_span}d, Seasonality={season_freq})',
-      fontsize=13,
-      fontweight='bold',
-      y=0.97,
-  )
-
-  palette = sns.color_palette('tab10', n_colors=len(active_cols))
-  color_map = dict(zip(active_cols, palette))
-
-  # --- ROW 1, COL 0: Causal Trend + Annotated Trend Strength ---
-  for col in active_cols:
-    t_str = diagnostics.loc[col, 'Trend_Strength'] * 100.0
-    ax_trend.plot(
-        trend_df.index,
-        trend_df[col],
-        linewidth=1.1,
-        alpha=0.9,
-        color=color_map[col],
-        label=f'{col} ({t_str:.1f}%)',
+    prefix = f'{ind_name}: ' if ind_name else ''
+    fig.suptitle(
+        f'{prefix}Causal Decomposition & Residual Diagnostics'
+        f' (EWMA={trend_span}d, Seasonality={season_freq})',
+        fontsize=13,
+        fontweight='bold',
+        y=0.97,
     )
-  mean_t_str = diagnostics['Trend_Strength'].mean() * 100.0
-  ax_trend.set_title(
-      f'Causal Trend (Mean Strength: {mean_t_str:.1f}%)',
-      fontweight='bold',
-  )
-  ax_trend.set_xlabel('')
-  ax_trend.legend(
-      title='Asset (Trend Strength)',
-      title_fontsize=7.5,
-      ncol=3,
-      fontsize=7.5,
-      loc='upper left',
-      frameon=True,
-      framealpha=0.88,
-  )
-  ax_trend.grid(True, alpha=0.3)
 
-  # --- ROW 1, COL 1: Causal Seasonality + Annotated Seasonality Strength ---
-  for col in active_cols:
-    seasonal_df_frq = seasonal_df.resample('ME').mean()
-    s_str = diagnostics.loc[col, 'Season_Strength'] * 100.0
-    ax_season.plot(
-        seasonal_df_frq.index,
-        seasonal_df_frq[col],
-        linewidth=1.0,
-        alpha=0.9,
-        color=color_map[col],
-        label=f'{col} ({s_str:.1f}%)',
+    color_map = dict(zip(active_cols, sns.color_palette('tab10', n_colors=len(active_cols))))
+
+    # Row 1, Col 0: Causal Trend + Trend Strength
+    for col in active_cols:
+        t_str = diagnostics.loc[col, 'Trend_Strength'] * 100.0
+        ax_trend.plot(
+            trend_df.index,
+            trend_df[col],
+            linewidth=1.1,
+            alpha=0.9,
+            color=color_map[col],
+            label=f'{col} ({t_str:.1f}%)',
+        )
+    mean_t_str = diagnostics['Trend_Strength'].mean() * 100.0
+    ax_trend.set_title(f'Causal Trend (Mean Strength: {mean_t_str:.1f}%)', fontweight='bold')
+    ax_trend.set_xlabel('')
+    ax_trend.legend(
+        title='Asset (Trend Strength)',
+        title_fontsize=7.5,
+        ncol=3,
+        fontsize=7.5,
+        loc='upper left',
+        frameon=True,
+        framealpha=0.88,
     )
-  ax_season.axhline(0, color='black', linestyle='--', linewidth=0.7)
-  mean_s_str = diagnostics['Season_Strength'].mean() * 100.0
-  ax_season.set_title(
-      f'Causal Seasonality ({season_freq} | Mean Strength: {mean_s_str:.1f}%)',
-      fontweight='bold',
-  )
-  ax_season.set_xlabel('')
-  ax_season.legend(
-      title='Asset (Season Strength)',
-      title_fontsize=7.5,
-      ncol=3,
-      fontsize=7.5,
-      loc='upper right',
-      frameon=True,
-      framealpha=0.88,
-  )
-  ax_season.grid(True, alpha=0.3)
+    ax_trend.grid(True, alpha=0.3)
 
-  # --- ROW 1, COL 2: Causal Residual ---
-  for col in active_cols:
-    ax_resid.plot(
-        resid_df.index,
-        resid_df[col],
-        linewidth=0.8,
-        alpha=0.85,
-        color=color_map[col],
-        label=col,
+    # Row 1, Col 1: Causal Seasonality + Seasonality Strength
+    for col in active_cols:
+        s_str = diagnostics.loc[col, 'Season_Strength'] * 100.0
+        ax_season.plot(
+            seasonal_df.index,
+            seasonal_df[col],
+            linewidth=1.0,
+            alpha=0.9,
+            color=color_map[col],
+            label=f'{col} ({s_str:.1f}%)',
+        )
+    ax_season.axhline(0, color='black', linestyle='--', linewidth=0.7)
+    mean_s_str = diagnostics['Season_Strength'].mean() * 100.0
+    ax_season.set_title(
+        f'Causal Seasonality ({season_freq} | Mean Strength: {mean_s_str:.1f}%)',
+        fontweight='bold',
     )
-  ax_resid.axhline(0, color='black', linestyle='--', linewidth=0.7)
-  ax_resid.set_title('Causal Residual (Innovations)', fontweight='bold')
-  ax_resid.set_xlabel('')
-  ax_resid.grid(True, alpha=0.3)
-
-  # --- ROW 2, COL 0..1 (SPANNED): Seasonal Coefficient Mean / Std Heatmap ---
-  heat_df = components['season_ir'].loc[active_cols].copy()
-
-
-  heat_df.columns = [bucket_labels.get(b, str(b)) for b in heat_df.columns]
-  vmax = max(1.0, float(np.nanmax(np.abs(heat_df.values))))
-  show_annot = len(heat_df.columns) <= 15
-
-  plot.heatmap(
-      heat_df,
-      annot=show_annot,
-      fmt='.2f',
-      center=0,
-      vmin=-vmax,
-      vmax=vmax,
-      cbar=True,
-      cbar_kws={'shrink': 0.85, 'label': 'Mean / Std'},
-      ax=ax_heat,
-      linewidths=0.5,
-      annot_kws={'size': 8.5},
-  )
-  ax_heat.set_title(
-      f'Seasonal Coefficient Mean / Std ({season_freq.capitalize()} Buckets)',
-      fontweight='bold',
-  )
-  ax_heat.set_xlabel(f'Seasonality ({season_freq.capitalize()})')
-  ax_heat.set_ylabel('FX')
-  ax_heat.tick_params(axis='x', rotation=0, labelsize=9)
-  ax_heat.tick_params(axis='y', rotation=0, labelsize=9)
-
-  # --- ROW 2, COL 2: Residual ACF Curves ---
-  for col in active_cols:
-    curve = diagnostics.loc[col, 'ACF_Curve'][:acf_lags]
-    lags_arr = np.arange(1, len(curve) + 1)
-    ax_acf.plot(
-        lags_arr,
-        curve,
-        marker='o',
-        markersize=3,
-        linewidth=1.3,
-        color=color_map[col],
-        label=col,
+    ax_season.set_xlabel('')
+    ax_season.legend(
+        title='Asset (Season Strength)',
+        title_fontsize=7.5,
+        ncol=3,
+        fontsize=7.5,
+        loc='upper right',
+        frameon=True,
+        framealpha=0.88,
     )
-  med_obs = diagnostics['Obs'].median()
-  conf_bound = 1.96 / np.sqrt(med_obs)
-  lags_full = np.arange(1, acf_lags + 1)
-  ax_acf.axhline(0, color='black', linestyle='-', linewidth=0.8)
-  ax_acf.axhline(
-      conf_bound,
-      color='gray',
-      linestyle='--',
-      linewidth=0.9,
-      label='95% WN Band',
-  )
-  ax_acf.axhline(-conf_bound, color='gray', linestyle='--', linewidth=0.9)
-  ax_acf.fill_between(
-      lags_full, -conf_bound, conf_bound, color='gray', alpha=0.12
-  )
-  ax_acf.set_title(
-      f'Residual ACF Curves (Lags 1–{acf_lags}d)', fontweight='bold'
-  )
-  ax_acf.set_xlabel('Lag (Trading Days)')
-  ax_acf.set_ylabel('Autocorrelation')
-  ax_acf.set_ylim(-0.2, 1.05)
-  ax_acf.legend(ncol=3, fontsize=7.5, loc='upper right', frameon=True)
-  ax_acf.grid(True, alpha=0.3)
+    ax_season.grid(True, alpha=0.3)
 
-  plt.show()
-  return
+    # Row 1, Col 2: Causal Residual
+    for col in active_cols:
+        ax_resid.plot(
+            resid_df.index,
+            resid_df[col],
+            linewidth=0.8,
+            alpha=0.85,
+            color=color_map[col],
+            label=col,
+        )
+    ax_resid.axhline(0, color='black', linestyle='--', linewidth=0.7)
+    ax_resid.set_title('Causal Residual (Innovations)', fontweight='bold')
+    ax_resid.set_xlabel('')
+    ax_resid.grid(True, alpha=0.3)
+
+    # Row 2, Col 0..1: Seasonal Coefficient Consistency Heatmap
+    heat_df = components['season_ir'].loc[active_cols].copy()
+    heat_df.columns = [bucket_labels.get(b, str(b)) for b in heat_df.columns]
+    vmax = max(1.0, float(np.nanmax(np.abs(heat_df.values))))
+
+    plot.heatmap(
+        heat_df,
+        annot=len(heat_df.columns) <= 15,
+        fmt='.2f',
+        center=0,
+        vmin=-vmax,
+        vmax=vmax,
+        cbar=True,
+        cbar_kws={'shrink': 0.85, 'label': 'Mean / Std'},
+        ax=ax_heat,
+        linewidths=0.5,
+        annot_kws={'size': 8.5},
+    )
+    ax_heat.set_title(
+        f'Seasonal Coefficient Mean / Std ({season_freq.capitalize()} Buckets)',
+        fontweight='bold',
+    )
+    ax_heat.set_xlabel(f'Seasonality ({season_freq.capitalize()})')
+    ax_heat.set_ylabel('FX')
+    ax_heat.tick_params(axis='x', rotation=0, labelsize=9)
+    ax_heat.tick_params(axis='y', rotation=0, labelsize=9)
+
+    # Row 2, Col 2: Residual ACF Curves
+    for col in active_cols:
+        curve = diagnostics.loc[col, 'ACF_Curve'][:acf_lags]
+        ax_acf.plot(
+            np.arange(1, len(curve) + 1),
+            curve,
+            marker='o',
+            markersize=3,
+            linewidth=1.3,
+            color=color_map[col],
+            label=col,
+        )
+    conf_bound = 1.96 / np.sqrt(diagnostics['Obs'].median())
+    lags_full = np.arange(1, acf_lags + 1)
+    ax_acf.axhline(0, color='black', linestyle='-', linewidth=0.8)
+    ax_acf.axhline(conf_bound, color='gray', linestyle='--', linewidth=0.9, label='95% WN Band')
+    ax_acf.axhline(-conf_bound, color='gray', linestyle='--', linewidth=0.9)
+    ax_acf.fill_between(lags_full, -conf_bound, conf_bound, color='gray', alpha=0.12)
+    ax_acf.set_title(f'Residual ACF Curves (Lags 1–{acf_lags}d)', fontweight='bold')
+    ax_acf.set_xlabel('Lag (Trading Days)')
+    ax_acf.set_ylabel('Autocorrelation')
+    ax_acf.set_ylim(-0.2, 1.05)
+    ax_acf.legend(ncol=3, fontsize=7.5, loc='upper right', frameon=True)
+    ax_acf.grid(True, alpha=0.3)
+
+    plt.show()
 
 
 import pandas as pd
@@ -735,6 +707,70 @@ def cross_correlation(df, ind_name='', n_year=None, min_count_pct=0.25, **kwargs
         plot.corr_map(corr, dist_mat=dist_mat_full_sample.loc[good_cols, good_cols],
                       title=f'Correlation of {ind_name} ({k}), obs={sample_size}', center=0,
                       **kwargs)
+
+
+def plot_lead_lag_corr(
+    ll_corr_df: pd.DataFrame,
+    title: str = 'Lead-Lag Forward Correlation',
+    alpha: float = 0.05,
+    figsize: tuple[float, float] = (16, 6),
+    ax: plt.Axes | None = None,
+) -> plt.Axes:
+    """Plots cross-sectional boxplots aligned with pooled panel correlation across lags."""
+    corr_by_sec = (
+        ll_corr_df['corr']
+        .drop(index=['CrossSec_Mean', 'MEAN', 'ALL'], level='Series', errors='ignore')
+        .unstack('Lag')
+    )
+    lags = corr_by_sec.columns
+    positions = np.arange(1, len(lags) + 1)
+
+    standalone = ax is None
+    if standalone:
+        fig, ax = plt.subplots(figsize=figsize)
+
+    corr_by_sec.boxplot(ax=ax, positions=positions, widths=0.5, grid=True)
+
+    if 'ALL' in ll_corr_df.index.get_level_values('Series'):
+        corr_panel = ll_corr_df['corr'].xs('ALL', level='Series').reindex(lags)
+        pval_panel = ll_corr_df['p_val'].xs('ALL', level='Series').reindex(lags)
+
+        ax.plot(
+            positions,
+            corr_panel.values,
+            color='#d62728',
+            marker='o',
+            markersize=6,
+            linewidth=2.0,
+            label=f'Panel Corr (ALL, p < {alpha:g})',
+            zorder=5,
+        )
+        insig = pval_panel.values >= alpha
+        if insig.any():
+            ax.scatter(
+                positions[insig],
+                corr_panel.values[insig],
+                facecolors='white',
+                edgecolors='#d62728',
+                s=45,
+                linewidth=1.5,
+                zorder=6,
+                label=f'p >= {alpha:g}',
+            )
+        ax.legend(loc='upper right', frameon=True)
+
+    ax.set_xticks(positions)
+    ax.set_xticklabels([int(lag) if float(lag).is_integer() else lag for lag in lags])
+    ax.axhline(0, color='black', linestyle='--', linewidth=1.0)
+    ax.set_xlabel('Lag (Trading Days)')
+    ax.set_ylabel('Forward Correlation')
+    ax.set_title(title, fontweight='bold')
+
+    if standalone:
+        plt.tight_layout()
+        plt.show()
+    return ax
+
 
 if __name__ == '__main__':
     def shift(arr, num, fill_value=0):

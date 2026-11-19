@@ -4,6 +4,24 @@ import numpy as np
 from scipy.cluster.hierarchy import linkage
 from scipy.spatial.distance import squareform
 
+_BUCKET_LABELS = {
+    'month': {
+        1: 'Jan', 2: 'Feb', 3: 'Mar', 4: 'Apr', 5: 'May', 6: 'Jun',
+        7: 'Jul', 8: 'Aug', 9: 'Sep', 10: 'Oct', 11: 'Nov', 12: 'Dec',
+    },
+    'dayofweek': {0: 'Mon', 1: 'Tue', 2: 'Wed', 3: 'Thu', 4: 'Fri'},
+    'week': {w: f'W{w}' for w in range(1, 54)},
+}
+
+CCY_COLORS = {
+    'USD': '#1f4e78', 'EUR': '#2e86c1', 'DEM': '#85c1e9', 'JPY': '#d95f02',
+    'GBP': '#1b9e77', 'CHF': '#e7298a', 'CAD': '#e6ab02', 'AUD': '#7570b3',
+    'NZD': '#66a61e', 'NOK': '#a6761d', 'SEK': '#666666',
+}
+
+DEFAULT_COLS = ['#d62728', '#e67e22', '#2e86c1', '#1b9e77']
+
+
 CMAP = sns.diverging_palette(20, 220, as_cmap=True)
 
 def heatmap(df, figsize=(10, 5), title=None, annot=True, ax=None, cbar=False, **kwargs):
