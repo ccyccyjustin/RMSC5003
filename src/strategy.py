@@ -2,7 +2,19 @@
 
 import numpy as np
 import pandas as pd
+import utils as ut
+import os
 
+cfg = ut.load_yml(os.path.dirname(__file__) + '/../config.yml')
+
+def remove_invalid_signal(sig, shift=1):
+    assert shift > 0
+    sig_clean = sig.copy()
+    pred_dates = pd.Series(sig.index, index=sig.index).shift(-shift)
+    for sec, sec_end in cfg['END_DATE'].items():
+        pred_delisted = pred_dates > pd.Timestamp(sec_end)
+        sig_clean.loc[pred_delisted, sec] = np.nan
+    return sig_clean
 
 def create_pair_returns(
     df: pd.DataFrame,
@@ -15,7 +27,7 @@ def create_pair_returns(
         if base_ccy not in df:
             df2[base_ccy] = 0.0
 
-    cols = list(df2.columns)
+    cols = [c for c in df2.columns if c != base_ccy] + [base_ccy]
     if leg1 is None:
         leg1 = cols
     elif not isinstance(leg1, list):
@@ -23,9 +35,6 @@ def create_pair_returns(
 
     pairs = {}
     for col1 in leg1:
-        if base_ccy is not None:
-            if col1 == base_ccy:
-                continue
         for col2 in cols:
             if (f'{col1}{col2}' in pairs) or (f'{col2}{col1}' in pairs) or (col1 == col2):
                 continue
@@ -85,55 +94,54 @@ def macd(df: pd.DataFrame, win: int) -> pd.DataFrame:
     slow = df.rolling(win * 3, min_periods=win).mean()
     return fast - slow
 
+from volatility import to_cov_tensor
+
 
 def build_baseline_carry_signal(
-    pair_tot_df: pd.DataFrame,
-    pair_carry_df: pd.DataFrame,
+    sig_raw: pd.DataFrame,
     secs: list[str],
-    cov_u: np.ndarray | None = None,
-    vol_span: int = 60,
-    min_vol_obs: int = 20,
+    cov_u: pd.DataFrame | np.ndarray | None = None,
     target_vol: float | None = None,
     base_ccy: str = 'USD',
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Builds the cross-sectional rank-demeaned all-pair FX carry strategy.
-
-    Returns
-    -------
-    tuple[pd.DataFrame, pd.DataFrame]
-        (sig_pair_df, w_u_df): Pair-level weights and equivalent net CCY/USD weights.
-        If `cov_u` and `target_vol` are provided, scales `w_u_df` (and `sig_pair_df`)
-        point-in-time to ex-ante annualized volatility `target_vol`.
-    """
-    sig_raw = pair_carry_df.rank(pct=True, axis=1)
-    sig_raw = sig_raw.sub(sig_raw.mean(axis=1), axis=0)
-    vol_pair = pair_tot_df.ewm(span=vol_span, min_periods=min_vol_obs).std()
-    valid_pair = sig_raw.notna() & (sig_raw != 0) & vol_pair.notna() & (vol_pair > 1e-6)
-    s_base = sig_raw.where(valid_pair, 0.0)
-    sig_pair = s_base.div(s_base.abs().sum(axis=1).replace(0, np.nan), axis=0)
-
+    """Cross-sectional rank-demeaned all-pair FX carry signal with disabled-asset handling."""
+    l1 = sig_raw.abs().sum(min_count=1, axis=1)
+    sig_pair = sig_raw.div(l1, axis=0)
     w_u = map_pair_to_base(sig_pair, base_ccy=base_ccy).reindex(columns=secs)
 
     if cov_u is not None and target_vol is not None:
+        S_tensor = to_cov_tensor(cov_u, w_u.index, secs)
         daily_target = target_vol / np.sqrt(252.0)
-        w_vals = w_u.values.copy()
-        s_vals = sig_pair.values.copy()
+        w_vals = w_u.to_numpy(dtype=float, copy=True)
+        s_vals = sig_pair.to_numpy(dtype=float, copy=True)
+
         for t in range(len(w_u)):
             w_t = w_vals[t]
-            S_u = cov_u[t]
-            if not (np.isfinite(w_t).any() and np.isfinite(S_u).all()):
+            S_u = S_tensor[t]
+            cov_live = np.isfinite(np.diag(S_u))
+            w_fin = np.isfinite(w_t)
+            held = w_fin #& (w_t != 0.0)
+
+            if not held.any() or np.any(held & ~cov_live):
                 w_vals[t] = np.nan
                 s_vals[t] = np.nan
                 continue
-            w_clean = np.nan_to_num(w_t, nan=0.0)
-            p_var = float(w_clean @ S_u @ w_clean)
+            S_sub = S_u[np.ix_(held, held)]
+            if not np.isfinite(S_sub).all():
+                w_vals[t] = np.nan
+                s_vals[t] = np.nan
+                continue
+
+            p_var = float(w_t[held] @ S_sub @ w_t[held])
             if p_var > 1e-16:
                 scale = daily_target / np.sqrt(p_var)
-                w_vals[t] = w_clean * scale
-                s_vals[t] = np.nan_to_num(s_vals[t], nan=0.0) * scale
+                # Live assets without carry (e.g. EUR pre-1999) get 0.0; disabled assets stay NaN
+                w_vals[t] = np.where(cov_live, np.where(w_fin, w_t * scale, 0.0), np.nan)
+                s_vals[t] = s_vals[t] * scale
             else:
                 w_vals[t] = np.nan
                 s_vals[t] = np.nan
+
         w_u = pd.DataFrame(w_vals, index=w_u.index, columns=secs)
         sig_pair = pd.DataFrame(s_vals, index=sig_pair.index, columns=sig_pair.columns)
 
@@ -237,7 +245,7 @@ def build_single_base_hedged_signal(
     tot_u_df: pd.DataFrame,
     carry_df: pd.DataFrame,
     fl_df: pd.DataFrame,
-    cov_u: np.ndarray,
+    cov_u: pd.DataFrame | np.ndarray,
     secs_list: list[str],
     secs_u_list: list[str],
     vol_span: int = 60,
@@ -245,25 +253,11 @@ def build_single_base_hedged_signal(
     hard_peg_ann: float = 0.005,
     target_vol: float = 0.10,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Builds a strictly point-in-time single-base FX carry sub-signal for `base_ccy`.
-
-    1. Trades all active spot pairs CCY/base_ccy for CCY != base_ccy.
-    2. Projects the demeaned equal-vol carry sign orthogonal to Cov_t(r^{(B)}, f_B)
-       so realized PnL is uncorrelated with `base_ccy`'s PC1 factor.
-    3. Applies a causal `vol_floor_ann` floor and `hard_peg_ann` filter to prevent
-       leverage explosions on pegged crosses (e.g. DEMEUR post-1999, EURCHF 2011-2015).
-    4. Scales ex-ante portfolio volatility to `target_vol`.
-
-    Returns
-    -------
-    tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]
-        (w_B_df, w_u_df, r_B_tot_df, vol_B_df)
-    """
     pair_names, M_B = get_base_pair_map(base_ccy, secs_list, secs_u_list)
 
-    r_spot_arr = rets_u_df[secs_list].fillna(0.0).values
-    r_tot_arr = tot_u_df[secs_list].combine_first(rets_u_df[secs_list]).fillna(0.0).values
-    u_valid = rets_u_df[secs_list].notna().values.astype(float)
+    r_spot_arr = rets_u_df[secs_list].fillna(0.0).to_numpy(float)
+    r_tot_arr = tot_u_df[secs_list].fillna(0.0).to_numpy(float) #.combine_first(rets_u_df[secs_list])
+    u_valid = rets_u_df[secs_list].notna().to_numpy(float)
     p_valid = (u_valid @ np.abs(M_B)) == np.sum(np.abs(M_B), axis=0)
 
     r_B_spot_df = pd.DataFrame(r_spot_arr @ M_B, index=rets_u_df.index, columns=pair_names).where(p_valid)
@@ -284,21 +278,35 @@ def build_single_base_hedged_signal(
     vol_B_df = vol_raw_df.clip(lower=vol_floor_daily)
 
     T_len, N_p = r_B_tot_df.shape
+    N_u = len(secs_list)
     w_B_arr = np.full((T_len, N_p), np.nan)
+    w_u_arr = np.full((T_len, N_u), np.nan)
 
-    l_B_arr = fl_df[base_ccy][secs_list].values
-    c_arr = carry_B_df.values
-    v_arr = vol_B_df.values
-    v_raw_arr = vol_raw_df.values
+    S_tensor = to_cov_tensor(cov_u, rets_u_df.index, secs_list)
+    l_B_arr = fl_df.reindex(rets_u_df.index)[base_ccy][secs_list].to_numpy(float)
+    c_arr = carry_B_df.to_numpy(float)
+    v_arr = vol_B_df.to_numpy(float)
+    v_raw_arr = vol_raw_df.to_numpy(float)
+    r_spot_ok = rets_u_df[secs_list].notna().to_numpy(bool)
+    base_idx = secs_list.index(base_ccy) if base_ccy != 'USD' else None
 
     for t in range(60, T_len):
         l_t = l_B_arr[t]
-        S_u = cov_u[t]
-        if not (np.isfinite(l_t).all() and np.isfinite(S_u).all()):
+        S_u = S_tensor[t]
+
+        # Live securities: observed spot return, finite variance in S_u, finite loading in l_t
+        live_u = r_spot_ok[t] & np.isfinite(np.diag(S_u)) & np.isfinite(l_t)
+        if base_idx is not None and not live_u[base_idx]:
+            continue
+        if live_u.sum() < 2:
+            continue
+        S_u_live = S_u[np.ix_(live_u, live_u)]
+        if not np.isfinite(S_u_live).all():
             continue
 
+        pair_live = (np.abs(M_B[~live_u, :]).sum(axis=0) == 0) & p_valid[t]
         c_vals = c_arr[t]
-        active = np.isfinite(c_vals) & np.isfinite(v_raw_arr[t]) & (v_raw_arr[t] > hard_peg_daily)
+        active = pair_live & np.isfinite(c_vals) & np.isfinite(v_raw_arr[t]) & (v_raw_arr[t] > hard_peg_daily)
         if active.sum() < 2:
             continue
 
@@ -307,8 +315,8 @@ def build_single_base_hedged_signal(
         s_act[s_act == 0] = 1.0
         sig_act = v_arr[t, active]
 
-        M_B_act = M_B[:, active]
-        c_B = M_B_act.T @ (S_u @ l_t)
+        M_B_act_live = M_B[np.ix_(live_u, active)]
+        c_B = M_B_act_live.T @ (S_u_live @ l_t[live_u])
         c_tilde = c_B / sig_act
         ct_norm2 = float(np.dot(c_tilde, c_tilde))
         if ct_norm2 <= 1e-18:
@@ -317,16 +325,16 @@ def build_single_base_hedged_signal(
         u_orth = s_act - (np.dot(c_tilde, s_act) / ct_norm2) * c_tilde
         w_act = u_orth / sig_act
 
-        w_u_b = M_B_act @ w_act
-        p_var = float(w_u_b @ S_u @ w_u_b)
+        w_u_live = M_B_act_live @ w_act
+        p_var = float(w_u_live @ S_u_live @ w_u_live)
         if p_var > 1e-16:
             scale = daily_target / np.sqrt(p_var)
-            w_B_arr[t, :] = 0.0
+            w_B_arr[t, pair_live] = 0.0
             w_B_arr[t, active] = w_act * scale
+            w_u_arr[t, live_u] = w_u_live * scale
 
     w_B_df = pd.DataFrame(w_B_arr, index=tot_u_df.index, columns=pair_names)
-    w_u_df = pd.DataFrame(w_B_df.fillna(0.0).values @ M_B.T, index=tot_u_df.index, columns=secs_list)
-    w_u_df = w_u_df.where(w_B_df.notna().any(axis=1), np.nan)
+    w_u_df = pd.DataFrame(w_u_arr, index=tot_u_df.index, columns=secs_list)
     return w_B_df, w_u_df, r_B_tot_df, vol_B_df
 
 
@@ -335,7 +343,7 @@ def build_all_base_hedged_signals(
     tot_u_df: pd.DataFrame,
     carry_df: pd.DataFrame,
     fl_df: pd.DataFrame,
-    cov_u: np.ndarray,
+    cov_u: pd.DataFrame,
     secs_list: list[str],
     secs_u_list: list[str],
     vol_span: int = 60,
@@ -344,7 +352,7 @@ def build_all_base_hedged_signals(
     target_vol: float = 0.10,
 ) -> dict:
     """Constructs PC1-hedged equal-vol FX carry sub-signals for every base currency in `secs_u_list`."""
-    tot_u_cont = tot_u_df[secs_list].combine_first(rets_u_df[secs_list])
+    tot_u_cont = tot_u_df[secs_list]#.combine_first(rets_u_df[secs_list])
     sub_w_B, sub_w_u, sub_r_B, sub_pnl, sub_pair_pnls = {}, {}, {}, {}, {}
 
     for B in secs_u_list:
@@ -388,6 +396,14 @@ def summarize_base_subsignals(
     sub_pnl_df = sub_res['sub_pnl_df']
     for B in secs_u_list:
         p = sub_pnl_df.loc[bt_start:, B].dropna()
+        if len(p) < 252:
+            rows.append({
+                'Base': B, 'AnnRet (%)': np.nan, 'AnnVol (%)': np.nan, 'Sharpe': np.nan,
+                'Corr w/ Own PC1': np.nan, 'Corr (ex-SNB)': np.nan,
+                'Active PairVol Mean (%)': np.nan, 'Active PairVol CV': np.nan,
+            })
+            continue
+
         ann_ret = p.mean() * 252.0 * 100.0
         ann_vol = p.std(ddof=1) * np.sqrt(252.0) * 100.0
         sh = ann_ret / ann_vol
@@ -408,7 +424,7 @@ def summarize_base_subsignals(
             'Sharpe': round(sh, 3),
             'Corr w/ Own PC1': round(c_own, 4),
             'Corr (ex-SNB)': round(c_own_ex, 4),
-            'Active PairVol Mean (%)': round(float(pv_act.mean()), 2),
-            'Active PairVol CV': round(float(pv_act.std(ddof=1) / pv_act.mean()), 3),
+            'Active PairVol Mean (%)': round(float(pv_act.mean()), 2) if len(pv_act) else np.nan,
+            'Active PairVol CV': round(float(pv_act.std(ddof=1) / pv_act.mean()), 3) if len(pv_act) > 1 else np.nan,
         })
     return pd.DataFrame(rows).set_index('Base')

@@ -6,6 +6,7 @@ import utils as ut
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mtick
 import seaborn as sns
+import plot
 
 BT_CFG = ut.load_yml(os.path.dirname(__file__) + '/../config.yml')['BACKTEST']
 
@@ -326,7 +327,7 @@ def evaluate_pnl_dict(
     bt_start: str = '1989-01-30',
     f_tot_df: pd.DataFrame | None = None,
     beta_dict: dict[str, pd.DataFrame] | None = None,
-    secs_u: list[str] | None = None,
+    facs: list[str] | None = None,
 ) -> pd.DataFrame:
     """Computes performance, USD PC1 correlation, and factor variance dispersion for PnL series."""
     rows = []
@@ -343,15 +344,16 @@ def evaluate_pnl_dict(
         }
         if f_tot_df is not None and 'USD' in f_tot_df.columns:
             row['Corr(USD_PC1)'] = round(float(p.corr(f_tot_df.loc[p.index, 'USD'])), 4)
-        if f_tot_df is not None and beta_dict is not None and secs_u is not None and name in beta_dict:
+        if f_tot_df is not None and beta_dict is not None and facs is not None and name in beta_dict:
             b = beta_dict[name]
-            contrib = (b.shift(1) * f_tot_df[secs_u]).loc[p.index]
+            contrib = (b.shift(1) * f_tot_df[facs]).loc[p.index]
             recon = contrib.sum(axis=1, min_count=1)
             max_err = float((p - recon).abs().max())
             tot_v = float(p.var(ddof=1))
+            active_facs = [c for c in facs if contrib[c].notna().any()]
             vs = pd.Series({
                 c: float(np.cov(contrib[c].fillna(0.0), p, ddof=1)[0, 1] / tot_v * 100.0)
-                for c in secs_u
+                for c in active_facs
             })
             row['ReconErr'] = f'{max_err:.1e}'
             row['FacVS_Range (%)'] = f'[{vs.min():.1f}, {vs.max():.1f}]'
@@ -384,3 +386,100 @@ def compute_subperiod_sharpe(
                 row[r_name] = np.nan
         sub_rows.append(row)
     return pd.DataFrame(sub_rows).set_index('Strategy')
+
+
+def plot_carry_spot_pnl(carry_pnl, spot_pnl):
+    fac_tot_pnl = carry_pnl + spot_pnl
+    fac_tot_pnl = fac_tot_pnl.dropna(how='all')
+    bt_index = fac_tot_pnl.index
+
+    order_pnl = fac_tot_pnl.sum().sort_values(ascending=False).index
+    cum_carry = carry_pnl.loc[bt_index].fillna(0.0).cumsum() * 100
+    cum_spot = spot_pnl.loc[bt_index].fillna(0.0).cumsum() * 100
+    cum_tot = fac_tot_pnl.loc[bt_index].fillna(0.0).cumsum() * 100
+
+    fig, axes = plt.subplots(2, 2, figsize=(19, 11.5), dpi=150)
+    fig.patch.set_facecolor('white')
+
+    # --- Panel A: Aggregate Carry vs. Spot vs. Total Strategy PnL ---
+    ax = axes[0, 0]
+    tot_carry_s = cum_carry.sum(axis=1)
+    tot_spot_s = cum_spot.sum(axis=1)
+    tot_net_s = cum_tot.sum(axis=1)
+
+    ax.plot(tot_carry_s.index, tot_carry_s.values, color='#1b9e77', linewidth=2.2,
+            label=f'Total Carry PnL ({tot_carry_s.iloc[-1]:+.1f}%)')
+    ax.plot(tot_spot_s.index, tot_spot_s.values, color='#d62728', linewidth=1.8,
+            label=f'Total Spot PnL ({tot_spot_s.iloc[-1]:+.1f}%)')
+    ax.plot(tot_net_s.index, tot_net_s.values, color='#1f4e78', linewidth=2.3,
+            label=f'Net Total PnL = Carry + Spot ({tot_net_s.iloc[-1]:+.1f}%)')
+    ax.fill_between(tot_net_s.index, 0, tot_net_s.values, color='#1f4e78', alpha=0.08)
+    ax.axhline(0, color='black', linestyle='--', linewidth=0.9)
+    ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
+    ax.set_title('A. Aggregate Carry PnL = Sum of Carry + Spot', fontsize=11.5,
+                 fontweight='bold')
+    ax.set_ylabel('Cumulative Log Return (%)')
+    ax.legend(loc='upper left', fontsize=9.0, frameon=True, facecolor='#f8f9fa')
+    ax.grid(True, linestyle='--', alpha=0.35)
+    sns.despine(ax=ax)
+
+    # --- Panel B: Per-Factor Final Carry vs. Spot vs. Net Total Bar Chart ---
+    ax = axes[0, 1]
+    x_pos = np.arange(len(order_pnl))
+    c_vals = [carry_pnl[c].sum() * 100.0 for c in order_pnl]
+    s_vals = [spot_pnl[c].sum() * 100.0 for c in order_pnl]
+    t_vals = [fac_tot_pnl[c].sum() * 100.0 for c in order_pnl]
+
+    w = 0.38
+    ax.bar(x_pos - w / 2, c_vals, width=w, color='#1b9e77', alpha=0.88, edgecolor='white', label='Cumulative Carry PnL')
+    ax.bar(x_pos + w / 2, s_vals, width=w, color='#d62728', alpha=0.82, edgecolor='white', label='Cumulative Spot PnL')
+    ax.scatter(x_pos, t_vals, color='#1f4e78', marker='D', s=52, zorder=5, label='Net Total PnL (Carry + Spot)')
+    for i, tv in enumerate(t_vals):
+        offset = 2.5 if tv >= 0 else -4.2
+        ax.text(i, tv + offset, f'{tv:+.0f}%', ha='center', va='bottom' if tv >= 0 else 'top',
+                fontsize=8.2, fontweight='bold', color='#1f4e78')
+
+    ax.axhline(0, color='black', linewidth=0.9)
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(order_pnl, fontsize=9.5)
+    ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
+    ax.set_title('B. Cumulative PnL Attribution: Carry vs. Spot vs. Net Total (1989–2026)', fontsize=11.5,
+                 fontweight='bold')
+    ax.set_ylabel('Cumulative Return (%)')
+    ax.legend(loc='upper right', fontsize=8.8, frameon=True, facecolor='#f8f9fa')
+    ax.grid(True, axis='y', linestyle='--', alpha=0.35)
+    sns.despine(ax=ax)
+
+    # --- Panel C: Cumulative Factor Carry PnL Over Time ---
+    ax = axes[1, 0]
+    for c in order_pnl:
+        ax.plot(cum_carry.index, cum_carry[c].values, color=plot.CCY_COLORS[c], linewidth=2.0,
+                label=f'{c} ({cum_carry[c].iloc[-1]:+.1f}%)')
+    ax.axhline(0, color='black', linestyle=':', linewidth=0.8)
+    ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
+    ax.set_title('C. Cumulative Carry PnL', fontsize=11.5,
+                 fontweight='bold')
+    ax.set_ylabel('Cumulative Carry PnL (%)')
+    ax.legend(loc='upper left', ncol=3, fontsize=8.0, frameon=True, facecolor='#f8f9fa')
+    ax.grid(True, linestyle='--', alpha=0.35)
+    sns.despine(ax=ax)
+
+    # --- Panel D: Cumulative Factor Spot PnL Over Time ---
+    ax = axes[1, 1]
+    for c in order_pnl:
+        ax.plot(cum_spot.index, cum_spot[c].values, color=plot.CCY_COLORS[c], linewidth=2.0,
+                label=f'{c} ({cum_spot[c].iloc[-1]:+.1f}%)')
+    ax.axhline(0, color='black', linestyle='--', linewidth=0.9)
+    ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
+    ax.set_title('D. Cumulative Spot PnL', fontsize=11.5,
+                 fontweight='bold')
+    ax.set_ylabel('Cumulative Spot PnL (%)')
+    ax.legend(loc='lower left', ncol=3, fontsize=8.0, frameon=True, facecolor='#f8f9fa')
+    ax.grid(True, linestyle='--', alpha=0.35)
+    sns.despine(ax=ax)
+
+    fig.suptitle('Carry Strategy PnL Decomposition',
+                 fontsize=13.8, fontweight='bold', y=0.995)
+    plt.tight_layout(rect=[0, 0, 1, 0.97])
+    plt.savefig('../output/factor_pnl_carry_vs_spot.png', dpi=150, bbox_inches='tight')
+    plt.show()

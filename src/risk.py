@@ -4,63 +4,10 @@ from scipy.optimize import minimize
 import matplotlib.pyplot as plt
 import seaborn as sns
 import plot
+import matplotlib.ticker as mtick
+
 
 def _nonneg_pc1(
-    cov: np.ndarray,
-    v_init: np.ndarray | None = None,
-    tol: float = 1e-10,
-    max_iter: int = 200,
-) -> tuple[np.ndarray, float]:
-    """Solves max_{v >= 0, ||v||_2 = 1} v^T cov v via SLSQP with fast unconstrained path."""
-    eigvals, eigvecs = np.linalg.eigh(cov)
-    eigvals = np.maximum(eigvals, 0.0)
-    total_var = float(np.sum(eigvals))
-
-    v_unc = eigvecs[:, -1]
-    if np.sum(v_unc) < 0:
-        v_unc = -v_unc
-
-    if np.all(v_unc >= 0):
-        ev_ratio = float(eigvals[-1] / total_var) if total_var > 0 else np.nan
-        return v_unc, ev_ratio
-
-    n = cov.shape[0]
-    if (
-        v_init is not None
-        and v_init.shape == (n,)
-        and np.all(v_init >= 0)
-        and np.linalg.norm(v_init) > 1e-8
-    ):
-        v0 = v_init / np.linalg.norm(v_init)
-    else:
-        v0 = np.maximum(v_unc, 0.0)
-        norm_v0 = np.linalg.norm(v0)
-        v0 = (v0 / norm_v0) if norm_v0 > 1e-8 else (np.ones(n) / np.sqrt(n))
-
-    res = minimize(
-        fun=lambda x: -float(x @ cov @ x),
-        x0=v0,
-        jac=lambda x: -2.0 * (cov @ x),
-        bounds=[(0.0, 1.0)] * n,
-        constraints={
-            'type': 'eq',
-            'fun': lambda x: float(np.dot(x, x)) - 1.0,
-            'jac': lambda x: 2.0 * x,
-        },
-        method='SLSQP',
-        options={'ftol': tol, 'maxiter': max_iter},
-    )
-
-    v = np.maximum(res.x, 0.0)
-    norm_v = np.linalg.norm(v)
-    v = (v / norm_v) if norm_v > 1e-12 else v0
-
-    lam1_nn = float(v @ cov @ v)
-    ev_ratio = (lam1_nn / total_var) if total_var > 0 else np.nan
-    return v, ev_ratio
-
-
-def nonneg_pc1_fast(
     cov: np.ndarray,
     v_init: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
@@ -98,6 +45,7 @@ def compute_pc1(
     rets_u: pd.DataFrame,
     window: int = 780,
     min_obs: int = 260,
+    max_missing: int = 22,
     standardize: bool = True,
     vol_span: int = 260,
     min_vol_obs: int = 65,
@@ -131,7 +79,8 @@ def compute_pc1(
         w_vec = full_weights[-win.shape[0] :]
 
         col_counts = np.isfinite(win).sum(axis=0)
-        active = col_counts >= min_obs
+        is_live = np.isfinite(win[-max_missing:]).any(axis=0)
+        active = (col_counts >= min_obs) & is_live
         if active.sum() < 2:
             continue
 
@@ -156,12 +105,13 @@ def compute_pc1(
             np.fill_diagonal(cov, 1.0)
 
         v_prev_act = prev_v1_full[active] if prev_v1_full is not None else None
-        v1, total_var = nonneg_pc1_fast(cov, v_init=v_prev_act)
+        v1, total_var = _nonneg_pc1(cov, v_init=v_prev_act)
         lam1_nn = float(v1 @ cov @ v1)
         ev_ratio = (lam1_nn / total_var) if total_var > 0 else np.nan
 
         v1_full = np.zeros(n_assets)
         v1_full[active] = v1
+        v1_full[~active] = np.nan
         prev_v1_full = v1_full
         v1_arr[t, :] = v1_full
         ev_ratio_arr[t] = ev_ratio
@@ -191,6 +141,7 @@ def load_factor_loadings(
     df.index.name = 'Date'
     if target_index is not None:
         df = df.reindex(target_index)
+    df.columns.names = ['fac', 'sec']
     return df
 
 
@@ -198,12 +149,12 @@ def compute_factor_returns(
     fl_df: pd.DataFrame,
     ret_u_df: pd.DataFrame,
     secs: list[str],
-    secs_u: list[str],
+    facs: list[str],
 ) -> pd.DataFrame:
     """Computes point-in-time factor return series f_c(t) = l_{c, t-1}^T r_{u, t}."""
     return pd.DataFrame({
         c: (fl_df[c][secs].shift(1) * ret_u_df[secs]).sum(axis=1, min_count=1)
-        for c in secs_u
+        for c in facs
     })
 
 
@@ -211,127 +162,259 @@ def decompose_to_factors(
     w_u_df: pd.DataFrame,
     fl_df: pd.DataFrame,
     secs: list[str],
-    secs_u: list[str],
+    facs: list[str],
 ) -> pd.DataFrame:
     """Decomposes CCY/USD weights w_{u, t} into minimum-norm factor weights beta_t = pinv(L_t) @ w_{u, t}.
 
     Because rank(L_t) = N, L_t @ beta_t == w_{u, t} holds identically, guaranteeing
     100% daily PnL explanation: sum_c beta_{c, t-1} * f_{c, t} == PnL_t.
     """
-    L_all = np.stack([fl_df[c][secs].values for c in secs_u], axis=2)  # (T, N, K)
+    fl_aligned = fl_df.reindex(w_u_df.index)
+    L_all = np.stack([fl_aligned[c][secs].values for c in facs], axis=2)  # (T, N, K)
     W_all = w_u_df[secs].values
-    beta_arr = np.full((len(w_u_df), len(secs_u)), np.nan)
+    T, N, K = L_all.shape
+    beta_arr = np.full((T, K), np.nan)
 
-    for t in range(len(w_u_df)):
+    for t in range(T):
         w_t, L_t = W_all[t], L_all[t]
         if not np.isfinite(w_t).any():
             continue
-        act = np.isfinite(w_t) & np.isfinite(L_t).any(axis=1)
-        if act.sum() < 2:
+        live_secs = np.isfinite(w_t) & np.isfinite(L_t).any(axis=1)
+        if live_secs.sum() < 2:
             continue
-        w_sub = np.nan_to_num(w_t[act], nan=0.0)
-        L_sub = np.nan_to_num(L_t[act], nan=0.0)
-        beta_arr[t] = np.linalg.pinv(L_sub, rcond=1e-10) @ w_sub
 
-    return pd.DataFrame(beta_arr, index=w_u_df.index, columns=secs_u)
+        live_f = np.array([np.isfinite(L_t[live_secs, k]).all() for k in range(K)], dtype=bool)
+        if live_f.sum() < 2:
+            continue
+        L_sub = L_t[np.ix_(live_secs, live_f)]
+        beta_arr[t, live_f] = np.linalg.pinv(L_sub, rcond=1e-10) @ w_t[live_secs]
+
+    return pd.DataFrame(beta_arr, index=w_u_df.index, columns=facs).rename_axis('fac', axis=1)
+
+
+def compute_factor_cov(
+    fl_df: pd.DataFrame, cov_secs: pd.DataFrame, secs: list[str], facs: list[str]
+) -> pd.DataFrame:
+    dates = fl_df.index
+    T, N, K = len(dates), len(secs), len(facs)
+
+    idx_u = pd.MultiIndex.from_product([dates, secs])
+    S_u = cov_secs.reindex(index=idx_u, columns=secs).to_numpy(float).reshape(T, N, N)
+    L = np.stack([fl_df[c][secs].to_numpy(float) for c in facs], axis=2) # (T, N, F)
+
+    live_secs = np.isfinite(S_u.diagonal(axis1=1, axis2=2))
+    valid = np.isfinite(L) & live_secs[:, :, None]
+    L0 = np.where(valid, L, 0.0)
+    S0 = np.where(np.isfinite(S_u), S_u, 0.0)
+
+    cov_f = L0.swapaxes(1, 2) @ S0 @ L0 # L.T @ S @ L
+    cov_f = 0.5 * (cov_f + cov_f.swapaxes(1, 2))
+
+    # A factor is live as long as it has weights on at least 1 live sec
+    live_f = valid.any(axis=1)
+    cov_f = np.where(live_f[:, :, None] & live_f[:, None, :], cov_f, np.nan)
+
+    idx_f = pd.MultiIndex.from_product([dates, facs], names=[dates.name, None])
+    return pd.DataFrame(cov_f.reshape(T * K, K), index=idx_f, columns=facs)
 
 
 def compute_exante_factor_rc(
-    w_u_df: pd.DataFrame,
-    fl_df: pd.DataFrame,
-    cov_u: np.ndarray,
-    secs: list[str],
-    secs_u: list[str],
-    beta_df: pd.DataFrame | None = None,
+    beta_df: pd.DataFrame, cov_f: pd.DataFrame, facs: list[str]
 ) -> pd.DataFrame:
-    """Computes daily point-in-time ex-ante PC1 factor variance share (%) for a strategy."""
-    if beta_df is None:
-        beta_df = decompose_to_factors(w_u_df, fl_df, secs, secs_u)
+    dates = beta_df.index
+    T, K = len(dates), len(facs)
 
-    L_all = np.stack([fl_df[c][secs].values for c in secs_u], axis=2)
-    B_all = beta_df[secs_u].values
-    rc_arr = np.full((len(w_u_df), len(secs_u)), np.nan)
+    idx_f = pd.MultiIndex.from_product([dates, facs])
+    S_f = cov_f.reindex(index=idx_f, columns=facs).to_numpy(float).reshape(T, K, K)
+    B = beta_df[facs].to_numpy(float)
 
-    for t in range(len(w_u_df)):
-        b_t, L_t, S_u = B_all[t], L_all[t], cov_u[t]
-        if not (np.isfinite(b_t).all() and np.isfinite(L_t).all() and np.isfinite(S_u).all()):
-            continue
-        S_f = L_t.T @ S_u @ L_t
-        rc = b_t * (S_f @ b_t)
-        tot = float(np.sum(rc))
-        if tot > 1e-18:
-            rc_arr[t] = rc / tot * 100.0
+    live_f = np.isfinite(S_f.diagonal(axis1=1, axis2=2))
+    valid = np.isfinite(B) & live_f
+    B0 = np.where(valid, B, 0.0)
+    S0 = np.where(np.isfinite(S_f), S_f, 0.0)
 
-    return pd.DataFrame(rc_arr, index=w_u_df.index, columns=secs_u)
+    # RC_i = b_i * (Cov_f b)_i / SD(P)
+    # RRC_i = RC / SD(P) = b_i * (Cov_f b)_i / Var(P)
+    rc = B0 * (S0 @ B0[..., None])[..., 0]
+    tot = rc.sum(axis=1, keepdims=True)
+    held_bad = (np.isfinite(B) & (B != 0) & ~live_f).any(axis=1, keepdims=True)
+    ok = valid & (~held_bad) & (tot > 1e-18)
+
+    rc_pct = np.where(ok, rc / np.where(tot > 1e-18, tot, 1.0) * 100.0, np.nan)
+    return pd.DataFrame(rc_pct, index=dates, columns=facs)
 
 
-def compute_factor_exposure_table(
-    pnl_s: pd.Series,
-    beta_df: pd.DataFrame,
-    f_tot_df: pd.DataFrame,
-    secs_u: list[str],
-    bt_start: str = '1989-01-30',
-) -> tuple[pd.DataFrame, dict[str, float]]:
-    """Computes exact factor PnL reconstruction diagnostics and realized Euler variance shares."""
-    sub_pnl = pnl_s.loc[bt_start:].dropna()
-    sub_contrib = (beta_df.shift(1) * f_tot_df[secs_u]).loc[sub_pnl.index]
-    pnl_recon = sub_contrib.sum(axis=1, min_count=1)
+def compute_exante_factor_sensitivity(
+    beta_df: pd.DataFrame, cov_f: pd.DataFrame, facs: list[str]
+) -> pd.DataFrame:
+    """Ex-ante PnL sensitivity b_{c,t} = Cov_t(PnL, f_c) / Var_t(f_c) (% PnL per +1% factor move)."""
+    dates = beta_df.index
+    T, K = len(dates), len(facs)
 
-    err_max = float((sub_pnl - pnl_recon).abs().max())
-    r2_recon = float(
-        1.0
-        - ((sub_pnl - pnl_recon) ** 2).sum()
-        / ((sub_pnl - sub_pnl.mean()) ** 2).sum()
+    idx_f = pd.MultiIndex.from_product([dates, facs])
+    S_f = cov_f.reindex(index=idx_f, columns=facs).to_numpy(float).reshape(T, K, K)
+    B = beta_df[facs].to_numpy(float)
+
+    var_f = S_f.diagonal(axis1=1, axis2=2)
+    live_f = np.isfinite(var_f) & (var_f > 1e-18)
+    valid = np.isfinite(B) & live_f
+    B0 = np.where(valid, B, 0.0)
+    S0 = np.where(np.isfinite(S_f), S_f, 0.0)
+
+    cov_pf = (S0 @ B0[..., None])[..., 0]
+    held_bad = (np.isfinite(B) & (B != 0) & ~live_f).any(axis=1, keepdims=True)
+    ok = live_f & (~held_bad) & valid.any(axis=1, keepdims=True)
+
+    sens = np.where(ok, cov_pf / np.where(live_f, var_f, 1.0), np.nan)
+    return pd.DataFrame(sens, index=dates, columns=facs)
+
+
+import matplotlib.gridspec as gridspec
+
+def plot_risk_contribution(risk_con, risk_sens, top_n=None):
+    risk_con = risk_con.dropna(axis=1, how='all')
+    n_facs = risk_con.shape[1]
+    order_rc = risk_con.fillna(0).mean().sort_values(ascending=False).index.tolist()
+
+    if top_n is None:
+        top_n = n_facs
+    topn = order_rc[:top_n]
+    rc_q = risk_con[order_rc].resample('QE').mean()
+    rc_top = rc_q[topn].copy()
+    if n_facs > top_n:
+        rc_top['Others'] = rc_q[order_rc[top_n:]].sum(axis=1)
+
+    hhi_daily = (risk_con / 100.0).pow(2).sum(axis=1)
+    n_eff_fac = (1.0 / hhi_daily).rolling(63, min_periods=20).median()
+
+    fig = plt.figure(figsize=(20, 18.5), dpi=150)
+    fig.patch.set_facecolor('white')
+    n_rows = 4
+    ratios = [1.0, 0.75, 2.15, 2.15]
+    gs = gridspec.GridSpec(
+        n_rows, 2,
+        height_ratios=ratios,
+        width_ratios=[1.0, 0.012],
+        hspace=0.28,
+        wspace=0.008,
     )
 
-    sub_f = f_tot_df.loc[sub_pnl.index]
-    tot_var = float(sub_pnl.var(ddof=1))
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax2 = fig.add_subplot(gs[1, 0])
+    ax3 = fig.add_subplot(gs[2, 0])
+    cax3 = fig.add_subplot(gs[2, 1])
+    ax4 = fig.add_subplot(gs[3, 0])
+    cax4 = fig.add_subplot(gs[3, 1])
 
-    rows = []
-    for c in secs_u:
-        c_pnl = sub_contrib[c].fillna(0.0)
-        var_share = float(np.cov(c_pnl, sub_pnl, ddof=1)[0, 1] / tot_var * 100.0)
-        corr_f = float(sub_pnl.corr(sub_f[c]))
-        standalone_vol = float(c_pnl.std(ddof=1) * np.sqrt(252.0) * 100.0)
-        cum_ret = float(c_pnl.sum() * 100.0)
-        mean_beta = float(beta_df.loc[sub_pnl.index, c].mean())
-        rows.append({
-            'Factor': c,
-            'Mean_Beta': round(mean_beta, 4),
-            'Cum_PnL_Contrib (%)': round(cum_ret, 2),
-            'Standalone_Vol (%)': round(standalone_vol, 2),
-            'Realized_Var_Share (%)': round(var_share, 2),
-            'Corr(PnL, Factor)': round(corr_f, 4),
-        })
+    # --- Panel A: Signed (Diverging) Stacked Area Chart (Quarterly Mean, Sum = 100%) ---
+    pos_base = np.zeros(len(rc_top))
+    neg_base = np.zeros(len(rc_top))
+    x_dt = rc_top.index
 
-    table = pd.DataFrame(rows).set_index('Factor')
-    diagnostics = {
-        'max_recon_error': err_max,
-        'r2_recon': r2_recon,
-        'total_pnl_pct': float(sub_pnl.sum() * 100.0),
-        'sum_contrib_pct': float(table['Cum_PnL_Contrib (%)'].sum()),
-        'sum_var_share_pct': float(table['Realized_Var_Share (%)'].sum()),
-    }
-    return table, diagnostics
+    for col in rc_top.columns:
+        vals = rc_top[col].values
+        pos_v = np.maximum(vals, 0.0)
+        neg_v = np.minimum(vals, 0.0)
+        lbl = f"{col} (Avg={rc_top[col].mean():.1f}%)"
+        color = plot.CCY_COLORS.get(col, '#b0bec5')
+        ax1.fill_between(x_dt, pos_base, pos_base + pos_v, color=color, alpha=0.88, linewidth=0.3, edgecolor='white', label=lbl)
+        if (neg_v < 0).any():
+            ax1.fill_between(x_dt, neg_base, neg_base + neg_v, color=color, alpha=0.55, linewidth=0.3, edgecolor='white')
+        pos_base += pos_v
+        neg_base += neg_v
+
+    ax1.axhline(100, color='black', linestyle='--', linewidth=1.0, alpha=0.8, label='Net Sum = 100%')
+    ax1.axhline(0, color='black', linewidth=0.9)
+    ax1.set_xlim(x_dt.min(), x_dt.max())
+    ax1.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
+    ax1.set_title('A. Ex-Ante Relative Risk Contribution', fontsize=11.5, fontweight='bold')
+    ax1.set_ylabel('Risk Share (%)')
+    ax1.legend(loc='upper center', bbox_to_anchor=(0.5, 1.01), ncol=7, fontsize=8.5, frameon=True, facecolor='#f8f9fa')
+    ax1.grid(True, axis='y', linestyle='--', alpha=0.35)
+    sns.despine(ax=ax1)
+
+    # --- Panel B: Effective Number of Factors N_eff = 1 / sum((rc/100)^2) ---
+    ax2 = ax2
+    ax2.plot(n_eff_fac.index, n_eff_fac.values, color='#1f4e78', linewidth=1.7,
+             label='63D Rolling $N_{\\mathrm{eff}}$' + f' (Median = {(1.0/hhi_daily).median():.2f})')
+    ax2.fill_between(n_eff_fac.index, 0, n_eff_fac.values, color='#2e86c1', alpha=0.16)
+    ax2.axhline(n_facs, color='#1b9e77', linestyle='--', linewidth=1.2,
+                label='Parity Target ($N_{\\mathrm{eff}}$ = ' + f'{n_facs})')
+    ax2.axhline((1.0 / hhi_daily).median(), color='#d95f02', linestyle=':', linewidth=1.2)
+    ax2.set_xlim(x_dt.min(), x_dt.max())
+    ax2.set_title('B. Portfolio Risk Concentration: Effective Number of Factors  '
+                  '$N_{\\mathrm{eff}} = 1 / \\sum_c (\\mathrm{RC}_c)^2$',
+                  fontsize=11.5, fontweight='bold')
+    ax2.set_ylabel('Effective Factors')
+    ax2.legend(loc='upper right', fontsize=8.8, frameon=True, facecolor='#f8f9fa')
+    ax2.grid(True, linestyle='--', alpha=0.35)
+    sns.despine(ax=ax2)
+
+    # --- Panel C: Annual Factor × Year Heatmap (All 11 Factors, Col Sum = 100%) ---
+    rc_yr = risk_con[order_rc].groupby(risk_con.index.year).mean().T  # (11 x 38)
+    center = 100.0 / n_facs
+    sns.heatmap(
+        rc_yr,
+        ax=ax3,
+        cbar_ax=cax3,
+        cmap='RdBu',
+        center=center,
+        annot=True,
+        fmt='.0f',
+        annot_kws={'size': 8.5},
+        linewidths=0.4,
+        linecolor='white',
+        cbar_kws={'label': f'Risk Share (%)'}
+    )
+    ax3.set_title(f'C. Factor Risk Share (%) [White = {center:.1f}% Parity]', fontsize=11.5, fontweight='bold')
+    ax3.set_xlabel('')
+    ax3.set_ylabel('Factor')
+    ax3.tick_params(axis='x', rotation=45, labelsize=8.2)
+    ax3.tick_params(axis='y', rotation=0, labelsize=9.5)
+    cax3.tick_params(labelsize=8.5)
+
+    # --- Panel D: Large Full-Width Directional PnL Sensitivity Heatmap ---
+    sens_aligned = risk_sens.reindex(risk_con.index)[order_rc]
+    sens_yr = sens_aligned.groupby(sens_aligned.index.year).mean().T
+    sns.heatmap(
+        sens_yr * 100.0, ax=ax4, cbar_ax=cax4, cmap='RdBu', center=0.0,
+        annot=True, fmt='+.0f', annot_kws={'size': 7.8}, linewidths=0.4, linecolor='white',
+        cbar_kws={'label': 'PnL / +1% Factor'},
+    )
+    ax4.set_title('D. Directional PnL Sensitivity (%):  '
+                  '$b_{c,t} = \\mathrm{Cov}_t(\\mathrm{PnL}, f_c) / \\mathrm{Var}_t(f_c)$  ',
+                  fontsize=11.5, fontweight='bold')
+    ax4.set_xlabel('')
+    ax4.set_ylabel('Factor')
+    ax4.tick_params(axis='x', rotation=45, labelsize=8.2)
+    ax4.tick_params(axis='y', rotation=0, labelsize=9.5)
+    cax4.tick_params(labelsize=8.5)
+
+    fig.suptitle('Ex-Ante Factor Risk Shares & Directional PnL Sensitivity',
+                 fontsize=13.8, fontweight='bold', y=0.995)
+    fig.subplots_adjust(left=0.035, right=0.955, top=0.955, bottom=0.035)
+    plt.savefig('../output/rc_fac_1_visualization.png', dpi=150, bbox_inches='tight')
+    plt.show()
 
 
 def compute_pnl_factor_corr_table(
     pnl_dict: dict[str, pd.Series],
     f_tot_df: pd.DataFrame,
-    secs_u: list[str],
+    facs: list[str],
     bt_start: str = '1989-01-30',
 ) -> pd.DataFrame:
-    """Computes realized PnL correlation of each strategy against every PC1 factor."""
     rows = []
     for strat_name, pnl_s in pnl_dict.items():
         p = pnl_s.loc[bt_start:].dropna()
-        f_sub = f_tot_df.loc[p.index, secs_u]
-        corrs = {c: round(float(p.corr(f_sub[c])), 4) for c in secs_u}
-        vals = np.array(list(corrs.values()), dtype=float)
-        corrs['Mean |Corr|'] = round(float(np.mean(np.abs(vals))), 4)
-        corrs['Max |Corr|'] = round(float(np.max(np.abs(vals))), 4)
-        row = {'Strategy': strat_name, **corrs}
-        rows.append(row)
+        f_sub = f_tot_df.loc[p.index, facs]
+        corrs = {
+            c: (round(float(p.corr(f_sub[c])), 4) if f_sub[c].notna().sum() > 260 else np.nan)
+            for c in facs
+        }
+        vals = np.array([v for v in corrs.values() if np.isfinite(v)], dtype=float)
+        corrs['Mean |Corr|'] = round(float(np.mean(np.abs(vals))), 4) if len(vals) else np.nan
+        corrs['Max |Corr|'] = round(float(np.max(np.abs(vals))), 4) if len(vals) else np.nan
+        rows.append({'Strategy': strat_name, **corrs})
     return pd.DataFrame(rows).set_index('Strategy')
 
 
@@ -392,46 +475,24 @@ def solve_erc(
 
     return y / np.sqrt(float(y @ S_reg @ y))
 
+from volatility import to_cov_tensor
 
 def build_multibase_and_factor_rp(
     sub_w_u: dict[str, pd.DataFrame],
     fl_df: pd.DataFrame,
-    cov_u: np.ndarray,
+    cov_u: pd.DataFrame | np.ndarray,
     secs: list[str],
-    secs_u: list[str],
+    facs: list[str],
     target_vol: float = 0.10,
     reg_sub: float = 1e-4,
     reg_fac: float = 1e-5,
 ) -> dict[str, pd.DataFrame]:
-    """Combines all single-base sub-signals via two-layer causal Risk Parity (ERC).
-
-    Layer 1 (Step 3A — Multi-Base ERC):
-        Solves Spinu ERC across all active single-base sub-signals on day t so every
-        active base currency sub-signal contributes identical ex-ante variance share.
-    Layer 2 (Step 3B — PC1 Factor Risk Parity Overlay):
-        Decomposes the Layer 1 portfolio into factor directions d_t = sign(pinv(L_t) w_3A)
-        and solves signed Spinu ERC across all K PC1 factors in `fl_df`, returning
-        w_3B = L_t @ beta_3B scaled to `target_vol` with exact 1/K ex-ante factor risk parity.
-
-    Returns
-    -------
-    dict[str, pd.DataFrame]
-        Keys:
-        - 'w_erc_base': CCY/USD execution weights for Step 3A
-        - 'w_factor_rp': CCY/USD execution weights for Step 3B
-        - 'beta_erc_base': Exact factor weights for Step 3A (pinv(L_t) @ w_3A)
-        - 'beta_factor_rp': Exact factor weights for Step 3B (L_t @ beta_3B == w_3B)
-        - 'alpha_sub': Normalized Layer 1 sub-signal weights (%)
-        - 'alpha_sub_raw': Scaled Layer 1 sub-signal weights (sum_B alpha_raw_B * w_sub_B == w_3A)
-        - 'rc_sub_3a': Ex-ante base sub-signal risk share (%) for Step 3A
-        - 'rc_fac_3a': Ex-ante PC1 factor risk share (%) for Step 3A
-        - 'rc_fac_3b': Ex-ante PC1 factor risk share (%) for Step 3B
-    """
     idx = next(iter(sub_w_u.values())).index
-    T, N, K = len(idx), len(secs), len(secs_u)
+    T, N, K = len(idx), len(secs), len(facs)
 
-    W_sub_all = np.stack([sub_w_u[B][secs].values for B in secs_u], axis=2)  # (T, N, K)
-    L_all = np.stack([fl_df[c][secs].values for c in secs_u], axis=2)        # (T, N, K)
+    W_sub_all = np.stack([sub_w_u[B][secs].to_numpy(float) for B in facs], axis=2)
+    L_all = np.stack([fl_df.reindex(idx)[c][secs].to_numpy(float) for c in facs], axis=2)
+    S_tensor = to_cov_tensor(cov_u, idx, secs)
 
     w_erc_base = np.full((T, N), np.nan)
     w_fac_rp = np.full((T, N), np.nan)
@@ -448,21 +509,28 @@ def build_multibase_and_factor_rp(
     prev_y_fac = None
 
     for t in range(60, T):
-        W_t, L_t, S_u = W_sub_all[t], L_all[t], cov_u[t]
-        if not (np.isfinite(L_t).all() and np.isfinite(S_u).all()):
+        W_t, L_t, S_u = W_sub_all[t], L_all[t], S_tensor[t]
+
+        # Live securities: finite cov, finite loadings, AND live in sub-signals
+        live_secs = np.isfinite(np.diag(S_u)) & np.isfinite(L_t).any(axis=1) & np.isfinite(W_t).any(axis=1)
+        if live_secs.sum() < 2:
+            continue
+        S_u_live = S_u[np.ix_(live_secs, live_secs)]
+        if not np.isfinite(S_u_live).all():
             continue
 
-        # Identify active base sub-signals on day t (handles e.g. missing EUR carry pre-1999 or DEM 2002-2009)
         active_k = [
             k for k in range(K)
-            if np.isfinite(W_t[:, k]).all() and float(np.sum(np.abs(W_t[:, k]))) > 1e-12
+            if np.isfinite(W_t[live_secs, k]).all()
+            and float(np.sum(np.abs(W_t[live_secs, k]))) > 1e-12
+            and not np.any(np.isfinite(W_t[~live_secs, k]) & (W_t[~live_secs, k] != 0.0))
         ]
         if len(active_k) < 3:
             continue
 
-        # --- Layer 1: Equal Risk Contribution across active base-currency sub-signals ---
-        W_use = W_t[:, active_k]
-        S_sub = W_use.T @ S_u @ W_use
+        # --- Layer 1 (Step 3A): ERC across active base sub-signals ---
+        W_use = W_t[np.ix_(live_secs, active_k)]
+        S_sub = W_use.T @ S_u_live @ W_use
         if np.any(np.diag(S_sub) <= 1e-16):
             continue
 
@@ -474,54 +542,61 @@ def build_multibase_and_factor_rp(
         rc_sub_3a[t, active_k] = rc_sub / float(np.sum(rc_sub)) * 100.0
         alpha_arr[t, active_k] = alpha_t / float(np.sum(alpha_t)) * 100.0
 
-        w_comb = W_use @ alpha_t
-        p_vol_comb = np.sqrt(max(float(w_comb @ S_u @ w_comb), 1e-16))
+        w_comb_live = W_use @ alpha_t
+        p_vol_comb = np.sqrt(max(float(w_comb_live @ S_u_live @ w_comb_live), 1e-16))
         scale_3a = daily_target / p_vol_comb
-        w_comb *= scale_3a
+        w_comb_live *= scale_3a
 
-        w_erc_base[t] = w_comb
+        w_erc_base[t, live_secs] = w_comb_live
         alpha_raw_arr[t, active_k] = alpha_t * scale_3a
 
-        L_pinv = np.linalg.pinv(L_t, rcond=1e-10)
-        S_f = L_t.T @ S_u @ L_t
-        b3a = L_pinv @ w_comb
-        beta_3a_arr[t] = b3a
-        rc_f_3a = b3a * (S_f @ b3a)
-        rc_fac_3a[t] = rc_f_3a / float(np.sum(rc_f_3a)) * 100.0
+        # Active PC1 factors on day t (USD + every live security)
+        live_sec_names = {secs[i] for i in np.where(live_secs)[0]}
+        live_f = np.array([np.isfinite(L_t[live_secs, k]).all() for k in range(K)], dtype=bool)
+        if live_f.sum() < 2:
+            continue
 
-        # --- Layer 2: Equal Risk Exposure across all K PC1 factors in `fl_df` ---
-        signs = np.where(b3a >= 0.0, 1.0, -1.0)
+        L_live = L_t[np.ix_(live_secs, live_f)]
+        S_f_live = L_live.T @ S_u_live @ L_live
+        b3a_live = np.linalg.pinv(L_live, rcond=1e-10) @ w_comb_live
+        beta_3a_arr[t, live_f] = b3a_live
+        rc_f_3a = b3a_live * (S_f_live @ b3a_live)
+        rc_fac_3a[t, live_f] = rc_f_3a / float(np.sum(rc_f_3a)) * 100.0
+
+        # --- Layer 2 (Step 3B): Signed ERC across active PC1 factors ---
+        signs = np.where(b3a_live >= 0.0, 1.0, -1.0)
         if np.all(signs == signs[0]):
-            signs[int(np.argmin(np.abs(b3a)))] *= -1.0
+            signs[int(np.argmin(np.abs(b3a_live)))] *= -1.0
 
-        S_f_signed = (signs[:, None] * S_f) * signs[None, :]
-        y_init_f = prev_y_fac if (prev_y_fac is not None and len(prev_y_fac) == K) else None
+        S_f_signed = (signs[:, None] * S_f_live) * signs[None, :]
+        K_live = int(live_f.sum())
+        y_init_f = prev_y_fac if (prev_y_fac is not None and len(prev_y_fac) == K_live) else None
         y_fac = solve_erc(S_f_signed, reg=reg_fac, y_init=y_init_f)
         prev_y_fac = y_fac
 
         b3b_raw = signs * y_fac
-        w_rp = L_t @ b3b_raw
-        p_var_rp = float(w_rp @ S_u @ w_rp)
+        w_rp_live = L_live @ b3b_raw
+        p_var_rp = float(w_rp_live @ S_u_live @ w_rp_live)
         if p_var_rp > 1e-16:
             scale_rp = daily_target / np.sqrt(p_var_rp)
-            w_rp *= scale_rp
-            b3b = b3b_raw * scale_rp
+            w_rp_live *= scale_rp
+            b3b_live = b3b_raw * scale_rp
 
-            w_fac_rp[t] = w_rp
-            beta_3b_arr[t] = b3b
-            rc_f_3b = b3b * (S_f @ b3b)
-            rc_fac_3b[t] = rc_f_3b / float(np.sum(rc_f_3b)) * 100.0
+            w_fac_rp[t, live_secs] = w_rp_live
+            beta_3b_arr[t, live_f] = b3b_live
+            rc_f_3b = b3b_live * (S_f_live @ b3b_live)
+            rc_fac_3b[t, live_f] = rc_f_3b / float(np.sum(rc_f_3b)) * 100.0
 
     return {
         'w_erc_base': pd.DataFrame(w_erc_base, index=idx, columns=secs),
         'w_factor_rp': pd.DataFrame(w_fac_rp, index=idx, columns=secs),
-        'beta_erc_base': pd.DataFrame(beta_3a_arr, index=idx, columns=secs_u),
-        'beta_factor_rp': pd.DataFrame(beta_3b_arr, index=idx, columns=secs_u),
-        'alpha_sub': pd.DataFrame(alpha_arr, index=idx, columns=secs_u),
-        'alpha_sub_raw': pd.DataFrame(alpha_raw_arr, index=idx, columns=secs_u),
-        'rc_sub_3a': pd.DataFrame(rc_sub_3a, index=idx, columns=secs_u),
-        'rc_fac_3a': pd.DataFrame(rc_fac_3a, index=idx, columns=secs_u),
-        'rc_fac_3b': pd.DataFrame(rc_fac_3b, index=idx, columns=secs_u),
+        'beta_erc_base': pd.DataFrame(beta_3a_arr, index=idx, columns=facs),
+        'beta_factor_rp': pd.DataFrame(beta_3b_arr, index=idx, columns=facs),
+        'alpha_sub': pd.DataFrame(alpha_arr, index=idx, columns=facs),
+        'alpha_sub_raw': pd.DataFrame(alpha_raw_arr, index=idx, columns=facs),
+        'rc_sub_3a': pd.DataFrame(rc_sub_3a, index=idx, columns=facs),
+        'rc_fac_3a': pd.DataFrame(rc_fac_3a, index=idx, columns=facs),
+        'rc_fac_3b': pd.DataFrame(rc_fac_3b, index=idx, columns=facs),
     }
 
 
@@ -530,49 +605,9 @@ def build_multibase_and_factor_rp(
 # ==============================================================================
 
 
-def plot_factor_variance_bar(
-    exposure_df: pd.DataFrame,
-    title: str = 'Baseline Carry Strategy: Realized Variance Share by PC1 Factor (%)',
-    figsize: tuple[float, float] = (12, 5.2),
-    dpi: int = 150,
-    save_path: str | None = None,
-    show: bool = True,
-) -> tuple[plt.Figure, plt.Axes]:
-    """Plots sorted realized Euler variance shares (%) across all PC1 factors vs. parity."""
-    import matplotlib.ticker as mtick
-
-    df_sorted = exposure_df.sort_values('Realized_Var_Share (%)', ascending=False)
-    parity = 100.0 / len(df_sorted)
-
-    fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
-    fig.patch.set_facecolor('white')
-    colors = [plot.CCY_COLORS.get(c, '#2e86c1') for c in df_sorted.index]
-    bars = ax.bar(df_sorted.index, df_sorted['Realized_Var_Share (%)'], color=colors, edgecolor='white', alpha=0.92)
-    ax.axhline(parity, color='black', linestyle='--', linewidth=1.2, label=f'Equal Risk Parity ({parity:.2f}%)')
-
-    for bar in bars:
-        h = bar.get_height()
-        ax.text(bar.get_x() + bar.get_width() / 2.0, h + 0.35, f'{h:.1f}%', ha='center', va='bottom', fontsize=8.5, fontweight='bold')
-
-    ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
-    ax.set_ylim(0, max(df_sorted['Realized_Var_Share (%)'].max() * 1.18, parity * 1.5))
-    ax.set_title(title, fontsize=12, fontweight='bold')
-    ax.set_ylabel('Realized Share of Total Strategy Variance (%)')
-    ax.legend(loc='upper right', frameon=True, facecolor='#f8f9fa')
-    ax.grid(True, axis='y', linestyle='--', alpha=0.35)
-    sns.despine(ax=ax)
-
-    plt.tight_layout()
-    if save_path is not None:
-        plt.savefig(save_path, dpi=dpi, bbox_inches='tight')
-    if show:
-        plt.show()
-    return fig, ax
-
-
 def plot_pnl_factor_corr_heatmap(
     corr_df: pd.DataFrame,
-    secs_u: list[str] | None = None,
+    facs: list[str] | None = None,
     title: str = 'Realized PnL Correlation with All 11 PC1 Factors (1989–2026)',
     figsize: tuple[float, float] = (14.5, 4.8),
     dpi: int = 150,
@@ -580,7 +615,7 @@ def plot_pnl_factor_corr_heatmap(
     show: bool = True,
 ) -> tuple[plt.Figure, plt.Axes]:
     """Renders a diverging heatmap of strategy PnL correlations against all PC1 factors."""
-    cols = secs_u if secs_u is not None else [c for c in corr_df.columns if c not in ('Mean |Corr|', 'Max |Corr|')]
+    cols = facs if facs is not None else [c for c in corr_df.columns if c not in ('Mean |Corr|', 'Max |Corr|')]
     plot_data = corr_df[cols]
 
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
@@ -619,7 +654,7 @@ def plot_exante_risk_evolution(
     rc_fac_2_usd: pd.DataFrame,
     rc_sub_3a: pd.DataFrame,
     rc_fac_3b: pd.DataFrame,
-    secs_u: list[str],
+    facs: list[str],
     bt_start: str = '1989-01-30',
     smooth_win: int = 21,
     title: str = 'Step-by-Step Ex-Ante Risk Exposure Evolution Across Time (11-CCY Incl. DEM, 1989–2026)',
@@ -631,7 +666,7 @@ def plot_exante_risk_evolution(
     """Plots 2x2 time-series evolution of ex-ante risk shares across Steps 1, 2, 3A, and 3B."""
     import matplotlib.ticker as mtick
 
-    parity = 100.0 / len(secs_u)
+    parity = 100.0 / len(facs)
     fig, axes = plt.subplots(2, 2, figsize=figsize, dpi=dpi, sharex=True)
     fig.patch.set_facecolor('white')
 
@@ -642,15 +677,16 @@ def plot_exante_risk_evolution(
         (axes[1, 1], rc_fac_3b,    'Step 3B (Factor RP): Ex-Ante PC1 Factor Risk Share (%)',           (0, 20)),
     ]
 
-    legend_handles = [plt.Line2D([0], [0], color=CCY_COLORS.get(c, '#333333'), linewidth=2.2, label=c) for c in secs_u]
+    legend_handles = [plt.Line2D([0], [0], color=plot.CCY_COLORS.get(c, '#333333'), linewidth=2.2, label=c) for c in facs]
     legend_handles.append(plt.Line2D([0], [0], color='black', linestyle='--', linewidth=1.3, label=f'Parity ({parity:.1f}%)'))
 
     for ax, df_rc, p_title, ylims in panels:
-        sub = df_rc.loc[bt_start:, secs_u].rolling(smooth_win, min_periods=5).mean()
-        for c in secs_u:
+        sub = df_rc.loc[bt_start:, facs].rolling(smooth_win, min_periods=5).mean()
+        for c in facs:
             lw = 2.0 if (c == 'USD' and 'Step 2' in p_title) else 1.25
-            ax.plot(sub.index, sub[c].values, color=CCY_COLORS.get(c, '#333333'), linewidth=lw, alpha=0.9)
-        ax.axhline(parity, color='black', linestyle='--', linewidth=1.15)
+            ax.plot(sub.index, sub[c].values, color=plot.CCY_COLORS.get(c, '#333333'), linewidth=lw, alpha=0.9)
+        ts_parity = (100.0 / df_rc.loc[bt_start:, facs].notna().sum(axis=1))
+        ax.plot(ts_parity.index, ts_parity.values, color='black', linestyle='--', linewidth=1.15)
         ax.axhline(0.0, color='gray', linestyle=':', linewidth=0.8)
         ax.set_ylim(*ylims)
         ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
@@ -681,7 +717,7 @@ def plot_exante_risk_evolution(
     axes[1, 1].text(
         pd.Timestamp('1991-01-01'),
         15.5,
-        f'All {len(secs_u)} PC1 Factors Pinned to Exact {parity:.2f}% Ex-Ante Risk Share',
+        f'All {len(facs)} PC1 Factors Pinned to Exact {parity:.2f}% Ex-Ante Risk Share',
         fontsize=9.0,
         fontweight='bold',
         color='#145a32',
@@ -692,7 +728,7 @@ def plot_exante_risk_evolution(
         handles=legend_handles,
         loc='upper center',
         bbox_to_anchor=(0.5, 0.965),
-        ncol=min(len(secs_u) + 1, 12),
+        ncol=min(len(facs) + 1, 12),
         frameon=True,
         facecolor='#f8f9fa',
         edgecolor='#dddddd',
@@ -712,7 +748,7 @@ def plot_risk_verification_dashboard(
     beta_dict: dict[str, pd.DataFrame],
     f_tot: pd.DataFrame,
     usd_pair_pnls: pd.DataFrame,
-    secs_u: list[str],
+    facs: list[str],
     bt_start: str = '1989-01-30',
     title: str = 'FX Carry Risk Parity Backtest: 4-Panel Verification Dashboard (11-CCY Incl. DEM, 1989–2026)',
     figsize: tuple[float, float] = (19, 11.8),
@@ -789,18 +825,19 @@ def plot_risk_verification_dashboard(
     vs_dict = {}
     for s_name in strat_keys:
         p = pnl_dict[s_name].loc[bt_start:].dropna()
-        contrib = (beta_dict[s_name].shift(1) * f_tot[secs_u]).loc[p.index]
+        contrib = (beta_dict[s_name].shift(1) * f_tot[facs]).loc[p.index]
         tot_v = float(p.var(ddof=1))
+        active_facs = [c for c in facs if f_tot.loc[bt_start:, c].notna().any()]
         vs_dict[s_name] = [
             float(np.cov(contrib[c].fillna(0.0), p, ddof=1)[0, 1] / tot_v * 100.0)
-            for c in secs_u
+            for c in active_facs
         ]
-    vs_df = pd.DataFrame(vs_dict, index=secs_u)
+    vs_df = pd.DataFrame(vs_dict, index=facs)
     vs_df.plot.bar(ax=ax, color=[col_map[k] for k in vs_df.columns], edgecolor='white', width=0.80)
-    parity = 100.0 / len(secs_u)
+    parity = 100.0 / len(facs)
     ax.axhline(parity, color='black', linestyle='--', linewidth=1.2, label=f'Exact Factor Parity ({parity:.2f}%)')
     ax.set_ylim(0, max(float(vs_df.max().max()) * 1.18, 24.0))
-    ax.set_title(f'C. Step 1 → Step 3B: Realized Variance Share Across All {len(secs_u)} PC1 Factors (%)', fontsize=11.5, fontweight='bold')
+    ax.set_title(f'C. Step 1 → Step 3B: Realized Variance Share Across All {len(facs)} PC1 Factors (%)', fontsize=11.5, fontweight='bold')
     ax.set_ylabel('Share of Total Strategy Variance (%)')
     ax.tick_params(axis='x', rotation=0, labelsize=9.5)
     ax.legend(loc='upper right', fontsize=8.0, frameon=True, facecolor='#f8f9fa')
