@@ -41,15 +41,17 @@ def cache_datasets():
             if i == len(years) - 1:
                 df_dict[name].to_csv(f'../data/raw/{name}.csv')
 
+
 def reindex_df(df):
     df.index = pd.to_datetime(df.index)
-    df = df.asfreq('D')#.ffill(limit=5)
+    df = df.asfreq('D')
     trading_days = TRADING_DAYS.tz_localize(None)
 
     df_reindexed = df.reindex(trading_days)
     future_date = df_reindexed.bfill().isna().all(axis=1)
     df_reindexed = df_reindexed.loc[~future_date, :]
     return df_reindexed
+
 
 def resolve_sec(col_name: str, dataset_map, direction_map=cfg['DIRECTION']):
     """Resolves any column name to its underlying currency and net directional multiplier.
@@ -75,6 +77,15 @@ def resolve_sec(col_name: str, dataset_map, direction_map=cfg['DIRECTION']):
             return ccy
     return col_name
 
+def ffill_by_sec(df, ffill_limit_by_sec):
+    for col in df.columns:
+        if col in ffill_limit_by_sec:
+            df[col] = df[col].ffill(limit=ffill_limit_by_sec[col])
+        else:
+            df[col] = df[col].ffill(limit=ffill_limit_by_sec['DEFAULT'])
+    return df
+
+
 def clean_datasets(filenames):
     for f in filenames:
         df = pd.read_csv(f'../data/raw/{f}.csv', index_col=0)
@@ -83,6 +94,16 @@ def clean_datasets(filenames):
             continue
         if f != 'Liquidity':
             df = df.rename(columns=lambda s: resolve_sec(s, DATASET_MAP.loc[f]))
+
+        if f in cfg['FFILL_LIMIT']:
+            ffill_limit_by_sec = cfg['FFILL_LIMIT'][f]
+            df = ffill_by_sec(df, ffill_limit_by_sec)
+        else:
+            df = df.ffill(limit=cfg['FFILL_LIMIT']['DEFAULT'])
+
+        if f == 'Spot':
+            for sec, sec_end in cfg['END_DATE'].items():
+                df.loc[df.index > pd.Timestamp(sec_end), sec] = np.nan
         df.to_csv(f'../data/processed/{f}.csv')
 
 
@@ -91,15 +112,6 @@ def freq_check(df, **kwargs):
     ffill_count = df.ffill(limit=260).groupby(df.index.year).count()
     freq_check = orig_count / ffill_count
     plot.heatmap(freq_check, vmin=-1, vmax=1, **kwargs)
-
-
-def ffill_by_sec(df, ffill_limit_by_sec):
-    for col in df.columns:
-        if col in ffill_limit_by_sec:
-            df[col] = df[col].ffill(limit=ffill_limit_by_sec[col])
-        else:
-            df[col] = df[col].ffill(limit=ffill_limit_by_sec['DEFAULT'])
-    return df
 
 
 if __name__ == '__main__':
