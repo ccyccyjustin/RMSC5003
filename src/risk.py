@@ -5,6 +5,8 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import plot
 import matplotlib.ticker as mtick
+from volatility import to_cov_tensor
+import matplotlib.gridspec as gridspec
 
 
 def _nonneg_pc1(
@@ -269,7 +271,6 @@ def compute_exante_factor_sensitivity(
     return pd.DataFrame(sens, index=dates, columns=facs)
 
 
-import matplotlib.gridspec as gridspec
 
 def plot_risk_contribution(risk_con, risk_sens, top_n=None):
     risk_con = risk_con.dropna(axis=1, how='all')
@@ -422,27 +423,33 @@ def solve_erc(
     cov: np.ndarray,
     reg: float = 1e-5,
     y_init: np.ndarray | None = None,
+    budget: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Fast damped-Newton + L-BFGS-B solver for Spinu's strictly convex Risk Parity (ERC) problem."""
+    """Fast damped-Newton + L-BFGS-B solver for Spinu's convex Risk Budgeting (ERC) problem."""
     K = cov.shape[0]
     S = 0.5 * (cov + cov.T)
     diag_scale = max(float(np.mean(np.diag(S))), 1e-12)
     S_reg = S + reg * diag_scale * np.eye(K)
 
+    if budget is None:
+        b = np.full(K, 1.0 / K, dtype=float)
+    else:
+        b = np.maximum(np.asarray(budget, dtype=float), 1e-6)
+        b = b / float(np.sum(b))
+
     if y_init is not None and len(y_init) == K and np.all(y_init > 1e-7):
         y0 = y_init.copy()
     else:
-        y0 = 1.0 / np.sqrt(np.maximum(np.diag(S_reg), 1e-12))
+        y0 = np.sqrt(b) / np.sqrt(np.maximum(np.diag(S_reg), 1e-12))
     y0 /= np.sqrt(float(y0 @ S_reg @ y0))
-    inv_K = 1.0 / K
 
     y = y0
     for _ in range(25):
         Sy = S_reg @ y
-        g = Sy - inv_K / y
+        g = Sy - b / y
         if np.linalg.norm(g, np.inf) < 1e-10:
             break
-        H = S_reg + np.diag(inv_K / (y * y))
+        H = S_reg + np.diag(b / (y * y))
         try:
             step = np.linalg.solve(H, -g)
         except np.linalg.LinAlgError:
@@ -451,10 +458,10 @@ def solve_erc(
         alpha_s = 1.0
         while np.any(y + alpha_s * step <= 1e-10) and alpha_s > 1e-6:
             alpha_s *= 0.5
-        obj_curr = 0.5 * float(y @ Sy) - inv_K * float(np.sum(np.log(y)))
+        obj_curr = 0.5 * float(y @ Sy) - float(np.dot(b, np.log(y)))
         while alpha_s > 1e-6:
             y_new = y + alpha_s * step
-            obj_new = 0.5 * float(y_new @ (S_reg @ y_new)) - inv_K * float(np.sum(np.log(y_new)))
+            obj_new = 0.5 * float(y_new @ (S_reg @ y_new)) - float(np.dot(b, np.log(y_new)))
             if obj_new <= obj_curr + 1e-12:
                 y = y_new
                 break
@@ -462,11 +469,11 @@ def solve_erc(
         else:
             break
 
-    if np.linalg.norm(S_reg @ y - inv_K / y, np.inf) > 1e-6:
+    if np.linalg.norm(S_reg @ y - b / y, np.inf) > 1e-6:
         res = minimize(
-            fun=lambda x: 0.5 * float(x @ S_reg @ x) - inv_K * float(np.sum(np.log(x))),
+            fun=lambda x: 0.5 * float(x @ S_reg @ x) - float(np.dot(b, np.log(x))),
             x0=y,
-            jac=lambda x: (S_reg @ x) - inv_K / x,
+            jac=lambda x: (S_reg @ x) - b / x,
             bounds=[(1e-8, None)] * K,
             method='L-BFGS-B',
             options={'ftol': 1e-13, 'maxiter': 200},
@@ -475,7 +482,30 @@ def solve_erc(
 
     return y / np.sqrt(float(y @ S_reg @ y))
 
-from volatility import to_cov_tensor
+
+def compute_vol_regime_throttle(
+    rets_u_df: pd.DataFrame,
+    secs: list[str],
+    fast_span: int = 20,
+    slow_span: int = 252,
+    min_fast_obs: int = 10,
+    min_slow_obs: int = 60,
+    slope: float = 1.25,
+    trigger_ratio: float = 1.0,
+    min_scale: float = 0.25,
+    stress_series: pd.Series | None = None,
+) -> pd.Series:
+    """Strictly causal [min_scale, 1.0] risk multiplier from FX vol expansion (or external stress ratio)."""
+    if stress_series is not None:
+        ratio = stress_series.reindex(rets_u_df.index)
+    else:
+        rv_fast = rets_u_df[secs].ewm(span=fast_span, min_periods=min_fast_obs).std().mean(axis=1)
+        rv_slow = rets_u_df[secs].ewm(span=slow_span, min_periods=min_slow_obs).std().mean(axis=1)
+        ratio = rv_fast / rv_slow.replace(0.0, np.nan)
+
+    mult = (1.0 - slope * (ratio - trigger_ratio).clip(lower=0.0)).clip(lower=min_scale, upper=1.0)
+    return mult.fillna(1.0).rename('vol_throttle')
+
 
 def build_multibase_and_factor_rp(
     sub_w_u: dict[str, pd.DataFrame],
@@ -486,6 +516,13 @@ def build_multibase_and_factor_rp(
     target_vol: float = 0.10,
     reg_sub: float = 1e-4,
     reg_fac: float = 1e-5,
+    tradable_df: pd.DataFrame | None = None,
+    smooth_b_span: int | None = 20,
+    soft_budget: bool = True,
+    budget_floor: float = 0.25,
+    budget_cap: float = 1.75,
+    roro_hedge_frac: float = 0.50,
+    vol_throttle: pd.Series | None = None,
 ) -> dict[str, pd.DataFrame]:
     idx = next(iter(sub_w_u.values())).index
     T, N, K = len(idx), len(secs), len(facs)
@@ -493,6 +530,15 @@ def build_multibase_and_factor_rp(
     W_sub_all = np.stack([sub_w_u[B][secs].to_numpy(float) for B in facs], axis=2)
     L_all = np.stack([fl_df.reindex(idx)[c][secs].to_numpy(float) for c in facs], axis=2)
     S_tensor = to_cov_tensor(cov_u, idx, secs)
+
+    tradable_arr = (
+        tradable_df.reindex(index=idx, columns=secs).fillna(False).to_numpy(bool)
+        if tradable_df is not None else np.ones((T, N), dtype=bool)
+    )
+    vt_arr = (
+        vol_throttle.reindex(idx).fillna(1.0).clip(0.0, 1.0).to_numpy(float)
+        if vol_throttle is not None else np.ones(T, dtype=float)
+    )
 
     w_erc_base = np.full((T, N), np.nan)
     w_fac_rp = np.full((T, N), np.nan)
@@ -503,16 +549,22 @@ def build_multibase_and_factor_rp(
     rc_sub_3a = np.full((T, K), np.nan)
     rc_fac_3a = np.full((T, K), np.nan)
     rc_fac_3b = np.full((T, K), np.nan)
+    budget_3b_arr = np.full((T, K), np.nan)
 
     daily_target = target_vol / np.sqrt(252.0)
-    prev_alpha = None
-    prev_y_fac = None
+    prev_alpha, prev_y_fac = None, None
+    b3a_ema = np.zeros(K, dtype=float)
+    b3a_initialized = np.zeros(K, dtype=bool)
+    ema_alpha = (2.0 / (smooth_b_span + 1.0)) if (smooth_b_span is not None and smooth_b_span > 1) else 1.0
 
     for t in range(60, T):
         W_t, L_t, S_u = W_sub_all[t], L_all[t], S_tensor[t]
-
-        # Live securities: finite cov, finite loadings, AND live in sub-signals
-        live_secs = np.isfinite(np.diag(S_u)) & np.isfinite(L_t).any(axis=1) & np.isfinite(W_t).any(axis=1)
+        live_secs = (
+            tradable_arr[t]
+            & np.isfinite(np.diag(S_u))
+            & np.isfinite(L_t).any(axis=1)
+            & np.isfinite(W_t).any(axis=1)
+        )
         if live_secs.sum() < 2:
             continue
         S_u_live = S_u[np.ix_(live_secs, live_secs)]
@@ -543,49 +595,84 @@ def build_multibase_and_factor_rp(
         alpha_arr[t, active_k] = alpha_t / float(np.sum(alpha_t)) * 100.0
 
         w_comb_live = W_use @ alpha_t
-        p_vol_comb = np.sqrt(max(float(w_comb_live @ S_u_live @ w_comb_live), 1e-16))
-        scale_3a = daily_target / p_vol_comb
+        scale_3a = daily_target / np.sqrt(max(float(w_comb_live @ S_u_live @ w_comb_live), 1e-16))
         w_comb_live *= scale_3a
-
         w_erc_base[t, live_secs] = w_comb_live
         alpha_raw_arr[t, active_k] = alpha_t * scale_3a
 
-        # Active PC1 factors on day t (USD + every live security)
         live_sec_names = {secs[i] for i in np.where(live_secs)[0]}
-        live_f = np.array([np.isfinite(L_t[live_secs, k]).all() for k in range(K)], dtype=bool)
+        live_f = np.array([
+            (facs[k] == 'USD' or facs[k] in live_sec_names) and np.isfinite(L_t[live_secs, k]).all()
+            for k in range(K)
+        ], dtype=bool)
         if live_f.sum() < 2:
             continue
 
         L_live = L_t[np.ix_(live_secs, live_f)]
         S_f_live = L_live.T @ S_u_live @ L_live
-        b3a_live = np.linalg.pinv(L_live, rcond=1e-10) @ w_comb_live
+        L_pinv = np.linalg.pinv(L_live, rcond=1e-10)
+        b3a_live = L_pinv @ w_comb_live
         beta_3a_arr[t, live_f] = b3a_live
         rc_f_3a = b3a_live * (S_f_live @ b3a_live)
         rc_fac_3a[t, live_f] = rc_f_3a / float(np.sum(rc_f_3a)) * 100.0
 
-        # --- Layer 2 (Step 3B): Signed ERC across active PC1 factors ---
-        signs = np.where(b3a_live >= 0.0, 1.0, -1.0)
+        # --- Layer 2 (Step 3B): Smoothed Signed Risk Budgeting + RoRo Hedge + Vol Throttle ---
+        live_f_idx = np.where(live_f)[0]
+        if smooth_b_span is not None and smooth_b_span > 1:
+            for j, k_idx in enumerate(live_f_idx):
+                if not b3a_initialized[k_idx]:
+                    b3a_ema[k_idx] = b3a_live[j]
+                    b3a_initialized[k_idx] = True
+                else:
+                    b3a_ema[k_idx] = (1.0 - ema_alpha) * b3a_ema[k_idx] + ema_alpha * b3a_live[j]
+            sig_vec = b3a_ema[live_f_idx]
+        else:
+            sig_vec = b3a_live
+
+        signs = np.where(sig_vec >= 0.0, 1.0, -1.0)
         if np.all(signs == signs[0]):
-            signs[int(np.argmin(np.abs(b3a_live)))] *= -1.0
+            signs[int(np.argmin(np.abs(sig_vec)))] *= -1.0
+
+        K_live = int(live_f.sum())
+        if soft_budget:
+            abs_sig = np.abs(sig_vec)
+            rel_conv = np.clip(abs_sig / max(float(np.mean(abs_sig)), 1e-12), budget_floor, budget_cap)
+            fac_budget = rel_conv / float(np.sum(rel_conv))
+        else:
+            fac_budget = np.full(K_live, 1.0 / K_live, dtype=float)
+        budget_3b_arr[t, live_f] = fac_budget * 100.0
 
         S_f_signed = (signs[:, None] * S_f_live) * signs[None, :]
-        K_live = int(live_f.sum())
         y_init_f = prev_y_fac if (prev_y_fac is not None and len(prev_y_fac) == K_live) else None
-        y_fac = solve_erc(S_f_signed, reg=reg_fac, y_init=y_init_f)
+        y_fac = solve_erc(S_f_signed, reg=reg_fac, y_init=y_init_f, budget=fac_budget)
         prev_y_fac = y_fac
 
         b3b_raw = signs * y_fac
         w_rp_live = L_live @ b3b_raw
+
+        # Priority 2A: Cross-Factor Global RoRo PC1 Orthogonalization
+        if roro_hedge_frac > 0.0:
+            d_f = np.sqrt(np.maximum(np.diag(S_f_live), 1e-12))
+            corr_f = 0.5 * ((S_f_live / np.outer(d_f, d_f)) + (S_f_live / np.outer(d_f, d_f)).T)
+            _, evecs = np.linalg.eigh(corr_f)
+            l_roro = L_live @ (evecs[:, -1] / d_f)
+            cov_r = S_u_live @ l_roro
+            denom = float(l_roro @ cov_r)
+            if denom > 1e-18:
+                w_rp_live = w_rp_live - float(roro_hedge_frac) * (float(w_rp_live @ cov_r) / denom) * l_roro
+
+        # Priority 2B: Vol Targeting * Causal Vol-Regime Throttle
         p_var_rp = float(w_rp_live @ S_u_live @ w_rp_live)
         if p_var_rp > 1e-16:
-            scale_rp = daily_target / np.sqrt(p_var_rp)
+            scale_rp = (daily_target * vt_arr[t]) / np.sqrt(p_var_rp)
             w_rp_live *= scale_rp
-            b3b_live = b3b_raw * scale_rp
-
+            b3b_live = (L_pinv @ w_rp_live) if roro_hedge_frac > 0.0 else (b3b_raw * scale_rp)
             w_fac_rp[t, live_secs] = w_rp_live
             beta_3b_arr[t, live_f] = b3b_live
             rc_f_3b = b3b_live * (S_f_live @ b3b_live)
-            rc_fac_3b[t, live_f] = rc_f_3b / float(np.sum(rc_f_3b)) * 100.0
+            rc_tot = float(np.sum(rc_f_3b))
+            if rc_tot > 1e-18:
+                rc_fac_3b[t, live_f] = rc_f_3b / rc_tot * 100.0
 
     return {
         'w_erc_base': pd.DataFrame(w_erc_base, index=idx, columns=secs),
@@ -597,6 +684,8 @@ def build_multibase_and_factor_rp(
         'rc_sub_3a': pd.DataFrame(rc_sub_3a, index=idx, columns=facs),
         'rc_fac_3a': pd.DataFrame(rc_fac_3a, index=idx, columns=facs),
         'rc_fac_3b': pd.DataFrame(rc_fac_3b, index=idx, columns=facs),
+        'budget_3b': pd.DataFrame(budget_3b_arr, index=idx, columns=facs),
+        'vol_throttle': pd.Series(vt_arr, index=idx, name='vol_throttle'),
     }
 
 
@@ -664,8 +753,6 @@ def plot_exante_risk_evolution(
     show: bool = True,
 ) -> tuple[plt.Figure, np.ndarray]:
     """Plots 2x2 time-series evolution of ex-ante risk shares across Steps 1, 2, 3A, and 3B."""
-    import matplotlib.ticker as mtick
-
     parity = 100.0 / len(facs)
     fig, axes = plt.subplots(2, 2, figsize=figsize, dpi=dpi, sharex=True)
     fig.patch.set_facecolor('white')
@@ -764,8 +851,6 @@ def plot_risk_verification_dashboard(
     C. Step 1 → Step 3B: Realized Variance Share Across All PC1 Factors (%)
     D. Cumulative Total Return Comparison Across All 4 Stages (10% Target Vol)
     """
-    import matplotlib.ticker as mtick
-
     fig, axes = plt.subplots(2, 2, figsize=figsize, dpi=dpi)
     fig.patch.set_facecolor('white')
     strat_keys = list(pnl_dict.keys())

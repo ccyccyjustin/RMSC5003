@@ -1,12 +1,18 @@
 """Causal decomposition, cross-sectional correlation, and lead-lag analysis for G10 FX."""
 
-import numpy as np
-import pandas as pd
 import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 import plot
 import seaborn as sns
+from scipy import stats
+import statsmodels.api as sm
+import statsmodels.stats.sandwich_covariance as sw
 from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.stats.weightstats import DescrStatsW
+from statsmodels.tsa.stattools import acf
+from scipy.stats.mstats import winsorize
 
 
 def compute_causal_seasonality(
@@ -15,7 +21,11 @@ def compute_causal_seasonality(
     lookback_yr: int = 5,
     min_prior_years: int = 2,
 ) -> tuple[pd.Series, pd.DataFrame]:
-  """Zero-lookahead seasonality using ONLY completed prior calendar years (year < t.year)."""
+  """Zero-lookahead seasonality using ONLY completed prior calendar years (year < t.year).
+
+  Note: Kept strictly causal rather than using statsmodels STL/seasonal_decompose,
+  which rely on two-sided filters that would introduce lookahead bias.
+  """
   if season_freq == 'month':
     bucket = series.index.month
   elif season_freq == 'week':
@@ -47,15 +57,13 @@ def compute_causal_seasonality(
   )
   prior_bucket_mean = prior_sum / prior_cnt
 
-  annual_offset = prior_bucket_mean.mean(axis=1) # The mean across buckets in one calendar year
+  annual_offset = prior_bucket_mean.mean(axis=1)
   centered_table = prior_bucket_mean.sub(annual_offset, axis=0)
 
   lookup = centered_table.stack()
   lookup.index.names = ['year', 'bucket']
   mapped = df_tmp.set_index(['year', 'bucket']).index.map(lookup)
-  daily_seasonal = pd.Series(
-      mapped.values, index=series.index, dtype=float
-  )
+  daily_seasonal = pd.Series(mapped.values, index=series.index, dtype=float)
   return daily_seasonal, centered_table
 
 
@@ -67,9 +75,13 @@ def decompose_indicator_causal(
     min_prior_years: int = 2,
     acf_lags: int = 22,
     lb_lags: tuple = (5, 22),
-    ffill_limit: int = 5
+    ffill_limit: int = 5,
 ) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
-  """Zero-lookahead decomposition into Trend, Seasonality, and Residual."""
+  """Zero-lookahead decomposition into Trend, Seasonality, and Residual.
+
+  Reuses statsmodels `acf` (FFT-accelerated) and `acorr_ljungbox` for residual
+  autocorrelation diagnostics.
+  """
   trend_df = pd.DataFrame(index=df.index, columns=df.columns, dtype=float)
   seasonal_df = pd.DataFrame(index=df.index, columns=df.columns, dtype=float)
   resid_df = pd.DataFrame(index=df.index, columns=df.columns, dtype=float)
@@ -100,11 +112,10 @@ def decompose_indicator_causal(
     seasonal_df[col] = seasonal
     resid_df[col] = resid
 
-    # Mean / Std of seasonal coefficients per bucket across completed years
     b_mean = centered_table.mean(axis=0)
     b_std = seasonal.std()
     if b_std < 1e-7:
-        b_std = np.nan
+      b_std = np.nan
     season_ir_dict[col] = (b_mean / b_std).fillna(0.0)
 
     valid = pd.concat([y, trend, seasonal, resid], axis=1).dropna()
@@ -116,10 +127,11 @@ def decompose_indicator_causal(
     trend_strength = max(0.0, 1.0 - var_e / var_te) if var_te > 0 else np.nan
     season_strength = max(0.0, 1.0 - var_e / var_se) if var_se > 0 else np.nan
 
-    e_s = valid['E']
-    acf_vals = [e_s.autocorr(lag=k) for k in range(1, acf_lags + 1)]
+    e_s = valid['E'].values
+    max_acf = min(acf_lags, len(e_s) - 1)
+    acf_vals = acf(e_s, nlags=max_acf, fft=True)[1:].tolist() if max_acf >= 1 else []
 
-    diag_records.append({
+    rec = {
         'Series': col,
         'Obs': len(valid),
         'trend_span': trend_span,
@@ -127,7 +139,15 @@ def decompose_indicator_causal(
         'Trend_Strength': round(trend_strength, 4),
         'Season_Strength': round(season_strength, 4),
         'ACF_Curve': acf_vals,
-    })
+    }
+
+    valid_lb_lags = [int(k) for k in lb_lags if k < len(e_s)]
+    if valid_lb_lags:
+      lb_df = acorr_ljungbox(e_s, lags=valid_lb_lags, return_df=True)
+      for k in valid_lb_lags:
+        rec[f'LB_p_{k}d'] = round(float(lb_df.loc[k, 'lb_pvalue']), 4)
+
+    diag_records.append(rec)
 
   diagnostics = pd.DataFrame(diag_records).set_index('Series')
   active_cols = diagnostics.index.tolist()
@@ -306,24 +326,11 @@ def plot_indicator_decomp(
     plt.show()
 
 
-import pandas as pd
-from scipy import stats
-
-
 def get_ewm_weights(
     span: int,
     backward: bool = True,
 ) -> np.ndarray:
-  """Computes exponentially weighted moving average (EWM) weights over `horizon` steps.
-
-  Parameters
-  ----------
-  horizon : int
-      Number of forward steps H (k = 0, 1, ..., H - 1).
-  reverse : bool
-      If False (default), weights decay forward from t: w_k = (1 - alpha)^k.
-      If True, weights grow toward t + H - 1: w_k = (1 - alpha)^(H - 1 - k).
-  """
+  """Computes exponentially weighted moving average (EWM) weights over `span` steps."""
   if span < 1:
     raise ValueError('span must be >= 1')
 
@@ -355,115 +362,173 @@ def _to_2d_dataframe(
   raise TypeError(f'Unsupported input type: {type(arr)}')
 
 
-def _hac_stats_1d(
-    xv: np.ndarray,
-    yv: np.ndarray,
-    horizon: int,
-    h_eff: float,
-    corr_method: str = 'pearson',
-) -> tuple[float, int, float, float, float]:
-  """Computes correlation, N_obs, N_eff, Hansen-Hodrick HAC t-stat, and p-value for 1D arrays."""
-  n = len(xv)
-  n_eff = n / h_eff
-  if corr_method == 'spearman':
-    xr = stats.rankdata(xv)
-    yr = stats.rankdata(yv)
-    xz = (xr - xr.mean()) / xr.std(ddof=1)
-    yz = (yr - yr.mean()) / yr.std(ddof=1)
+def _resolve_hac_lags(t_len: int, horizon: int, maxlags: int | None, kernel: str) -> int:
+  """Selects HAC lag length: Newey-West plug-in floor combined with overlapping horizon."""
+  if maxlags is not None:
+    return max(0, min(int(maxlags), t_len - 1))
+  nw_auto = int(np.floor(4.0 * (max(t_len, 1) / 100.0) ** (2.0 / 9.0)))
+  if kernel == 'uniform':
+    # Pure Hansen-Hodrick truncation at H - 1 (or NW floor if horizon == 1)
+    nlags = max(horizon - 1, nw_auto if horizon <= 1 else 0)
   else:
-    xz = (xv - xv.mean()) / xv.std(ddof=1)
-    yz = (yv - yv.mean()) / yv.std(ddof=1)
-
-  r_hat = float(np.mean(xz * yz))
-  g = xz * (yz - r_hat * xz)
-  lrv = float(np.mean(g**2))
-  for lag in range(1, horizon):
-    if lag < n:
-      gamma_l = float(np.mean(g[lag:] * g[:-lag]))
-      lrv += 2.0 * gamma_l
-
-  se_hac = np.sqrt(max(lrv, 1e-12) / n)
-  t_hac = r_hat / se_hac
-  p_hac = 2.0 * (1.0 - stats.t.cdf(abs(t_hac), df=max(n_eff - 2, 1)))
-  return r_hat, n, n_eff, float(t_hac), float(p_hac)
+    # Bartlett kernel: at least max(ceil(1.5*(H-1)), NW rule-of-thumb) so overlap lags aren't over-damped
+    nlags = max(int(np.ceil(1.5 * max(horizon - 1, 0))), nw_auto)
+  return max(0, min(nlags, t_len - 1))
 
 
-def _effective_x_columns(
-    x_panel: pd.DataFrame, corr_method: str = 'pearson'
-) -> float:
-  """Computes effective number of independent columns M_eff(X) in [1, M] from R_X.
+def _parse_panel_data(x_panel, y_panel, panel):
+    y_df = _to_2d_dataframe(y_panel, default_prefix='Y')
+    if isinstance(x_panel, dict):
+        x_dict = {k: _to_2d_dataframe(v, default_prefix=k) for k, v in x_panel.items()}
+    else:
+        x_dict = {'X': _to_2d_dataframe(x_panel, default_prefix='X')}
+    x_names = list(x_dict.keys())
 
-  Uses the spectral participation ratio: M_eff(X) = M^2 / sum_{i,j} R_X[i, j]^2.
-  """
-  valid_cols = [c for c in x_panel.columns if x_panel[c].notna().sum() > 2]
-  m = len(valid_cols)
-  if m <= 1:
-    return float(max(m, 1))
-  r_x = x_panel[valid_cols].corr(method=corr_method).fillna(0.0).values
-  np.fill_diagonal(r_x, 1.0)
-  m_eff = float((m**2) / np.sum(r_x**2))
-  return float(np.clip(m_eff, 1.0, float(m)))
+    if not panel:
+        cols_dict = {'Y': y_df.iloc[:, 0], **{k: df_x.iloc[:, 0] for k, df_x in x_dict.items()}}
+        df_joint = pd.DataFrame(cols_dict).dropna().sort_index()
+        n_obs = len(df_joint)
+        t_unique = n_obs
+        time_codes = np.arange(n_obs, dtype=int)
+        entity_codes = np.zeros(n_obs, dtype=int)
+        y_arr = df_joint['Y'].to_numpy(dtype=float, copy=True)
+        X_arr = df_joint[x_names].to_numpy(dtype=float, copy=True)
+    else:
+        common_idx = y_df.index
+        common_cols = list(y_df.columns)
+        for df_x in x_dict.values():
+            common_idx = common_idx.intersection(df_x.index)
+            common_cols = [c for c in common_cols if c in df_x.columns]
+        common_idx = common_idx.sort_values()
+
+        Y_mat = y_df.reindex(index=common_idx, columns=common_cols).to_numpy(dtype=float)
+        X_mats = [
+            df_x.reindex(index=common_idx, columns=common_cols).to_numpy(dtype=float)
+            for df_x in x_dict.values()
+        ]
+        valid = np.isfinite(Y_mat)
+        for xm in X_mats:
+            valid &= np.isfinite(xm)
+
+        t_idx, entity_codes = np.nonzero(valid)
+        _, time_codes = np.unique(t_idx, return_inverse=True)
+        t_unique = int(time_codes.max() + 1) if len(time_codes) else 0
+        y_arr = Y_mat[valid]
+        X_arr = np.column_stack([xm[valid] for xm in X_mats]) if len(t_idx) else np.empty((0, len(x_names)))
+        n_obs = len(y_arr)
+    return X_arr, y_arr, n_obs, t_unique, time_codes, entity_codes, x_names
+
+def _pct_rank(x):
+    r = stats.rankdata(x)
+    r_norm = (r - np.min(r)) / (np.max(r) - np.min(r)) * 2
+    r_norm = r_norm - np.mean(r_norm)
+    return r_norm
 
 
-def _panel_driscoll_kraay_stats(
-    x_panel: pd.DataFrame,
-    y_panel: pd.DataFrame,
-    horizon: int,
-    h_eff: float,
-    corr_method: str = 'pearson',
-) -> tuple[float, int, float, float, float]:
-  """Computes pooled correlation, X-correlation-adjusted N_eff, and Driscoll-Kraay HAC stats."""
-  xy = pd.concat(
-      {'X': x_panel.stack(), 'Y': y_panel.stack()}, axis=1
-  ).dropna()
-  n_stack = len(xy)
-  if n_stack < 10:
-    return np.nan, n_stack, np.nan, np.nan, np.nan
+def _standardize_data(X_arr, y_arr, add_const, entity_codes, norm_by_asset, rank, q_clip=0.01):
+    y_arr = np.asarray(y_arr, dtype=float).copy()
+    X_arr = np.asarray(X_arr, dtype=float).copy()
 
-  if corr_method == 'spearman':
-    xr = stats.rankdata(xy['X'].values)
-    yr = stats.rankdata(xy['Y'].values)
-    xz = (xr - xr.mean()) / xr.std(ddof=1)
-    yz = (yr - yr.mean()) / yr.std(ddof=1)
-  else:
-    xv = xy['X'].values
-    yv = xy['Y'].values
-    xz = (xv - xv.mean()) / xv.std(ddof=1)
-    yz = (yv - yv.mean()) / yv.std(ddof=1)
+    def _zscore_group(v: np.ndarray, groups: np.ndarray) -> np.ndarray:
+        s = pd.Series(v)
+        mu = s.groupby(groups).transform('mean').to_numpy()
+        sd = s.groupby(groups).transform('std').to_numpy()
+        sd = np.where(np.isfinite(sd) & (sd > 1e-12), sd, np.nan)
+        return (v - mu) / sd
 
-  r_all = float(np.mean(xz * yz))
-  g_series = pd.Series(xz * (yz - r_all * xz), index=xy.index)
-  g_t = g_series.groupby(level=0).sum().sort_index().values
-  t_unique = len(g_t)
+    # 1. Rank or winsorize BEFORE final z-scoring so post-transform mean=0, std=1 holds
+    if rank:
+        if norm_by_asset:
+            y_arr = pd.Series(y_arr).groupby(entity_codes).rank().to_numpy(dtype=float)
+            for j in range(X_arr.shape[1]):
+                X_arr[:, j] = pd.Series(X_arr[:, j]).groupby(entity_codes).rank().to_numpy(dtype=float)
+        else:
+            y_arr = stats.rankdata(y_arr)
+            for j in range(X_arr.shape[1]):
+                X_arr[:, j] = stats.rankdata(X_arr[:, j])
+    else:
+        y_arr = np.asarray(winsorize(y_arr, limits=[q_clip, q_clip], nan_policy='omit'), dtype=float)
+        for j in range(X_arr.shape[1]):
+            X_arr[:, j] = np.asarray(
+                winsorize(X_arr[:, j], limits=[q_clip, q_clip], nan_policy='omit'), dtype=float
+            )
 
-  # 1. Cross-sectional effective independent columns from X's correlation matrix R_X
-  x_active = x_panel.where(y_panel.notna())
-  m_eff_x = _effective_x_columns(x_active, corr_method=corr_method)
-  m_actual = max(n_stack / max(t_unique, 1), 1.0)
-  m_eff_scaled = float(
-      np.clip(
-          m_eff_x * (m_actual / max(x_active.shape[1], 1)), 1.0, m_actual
-      )
+    # 2. Standardize per entity (removes entity FE + unit scale) or pooled (so OLS slope == corr)
+    if norm_by_asset:
+        y_arr = _zscore_group(y_arr, entity_codes)
+        for j in range(X_arr.shape[1]):
+            X_arr[:, j] = _zscore_group(X_arr[:, j], entity_codes)
+        add_const = False
+    else:
+        y_sd = y_arr.std(ddof=1)
+        y_arr = (y_arr - y_arr.mean()) / (y_sd if y_sd > 1e-12 else np.nan)
+        for j in range(X_arr.shape[1]):
+            x_sd = X_arr[:, j].std(ddof=1)
+            X_arr[:, j] = (X_arr[:, j] - X_arr[:, j].mean()) / (x_sd if x_sd > 1e-12 else np.nan)
+        add_const = True
+
+    return X_arr, y_arr, add_const
+
+
+def panel_ols_driscoll_kraay(
+    y_panel: pd.DataFrame | pd.Series,
+    x_panel: pd.DataFrame | pd.Series | dict[str, pd.DataFrame | pd.Series],
+    panel: bool = True,
+    horizon: int = 1,
+    maxlags: int | None = None,
+    kernel: str = 'bartlett',
+    add_const: bool = True,
+    norm_by_asset: bool = True,
+    rank: bool = False,
+    use_correction: str | bool | None = None,
+) -> tuple[sm.regression.linear_model.RegressionResultsWrapper, pd.DataFrame]:
+  """Fits 1D time-series or pooled/FE panel OLS with statsmodels Driscoll-Kraay SEs."""
+  X_arr, y_arr, n_obs, t_unique, time_codes, entity_codes, x_names = _parse_panel_data(x_panel, y_panel, panel)
+
+  if n_obs < 3:
+    raise ValueError(f'Insufficient joint observations ({n_obs}) for panel OLS.')
+
+  X_arr, y_arr, add_const = _standardize_data(X_arr, y_arr, add_const=add_const, rank=rank,
+                                              entity_codes=entity_codes, norm_by_asset=norm_by_asset)
+
+  # Perform OLS
+  X_df = pd.DataFrame(X_arr, columns=x_names)
+  if add_const:
+    X_df = sm.add_constant(X_df, has_constant='add')
+
+  nlags = _resolve_hac_lags(t_unique, horizon=horizon, maxlags=maxlags, kernel=kernel)
+  weights_func = sw.kernel_dict[kernel]
+  corr_opt = ('hac' if kernel != 'uniform' else False) if use_correction is None else use_correction
+
+  hac_model = sm.OLS(pd.Series(y_arr, name='Y'), X_df)
+  hac_res = hac_model.fit(
+      cov_type='hac-groupsum',
+      cov_kwds={
+          'time': time_codes,  # Required: index of time periods
+          'maxlags': nlags,  # Required: maximum number of lags (bandwidth)
+          'weights_func': weights_func,
+          'use_correction': corr_opt
+      }
   )
 
-  # 2. Temporal overlap & persistence variance inflation from score LRV
-  gamma_0_sum = float(np.sum(g_t**2))
-  lrv_sum = gamma_0_sum
-  for lag in range(1, horizon):
-    if lag < t_unique:
-      lrv_sum += 2.0 * float(np.sum(g_t[lag:] * g_t[:-lag]))
-  lrv_sum_eff = max(lrv_sum, gamma_0_sum)
+  ols_res = sm.OLS(pd.Series(y_arr, name='Y'), X_df).fit()
+  N_eff = n_obs * (ols_res.bse / hac_res.bse) ** 2
 
-  temp_inflation = float(
-      np.clip(lrv_sum_eff / max(gamma_0_sum, 1e-12), 1.0, h_eff)
+  summary_df = pd.DataFrame(
+      {
+          'coef': hac_res.params.values,
+          'se': hac_res.bse,
+          'tval': hac_res.tvalues,
+          'pval': hac_res.pvalues,
+          'nlags': nlags,
+          'T_periods': t_unique,
+          'N_obs': n_obs,
+          'N_eff': N_eff
+      },
+      index=hac_res.params.index,
   )
-  n_eff = (t_unique / temp_inflation) * m_eff_scaled
+  return hac_res, summary_df
 
-  # 3. Driscoll-Kraay HAC t-stat & Student-t p-value
-  se_dk = np.sqrt(lrv_sum_eff) / n_stack
-  t_dk = r_all / se_dk
-  p_dk = 2.0 * (1.0 - stats.t.cdf(abs(t_dk), df=max(n_eff - 2, 1)))
-  return r_all, n_stack, float(n_eff), float(t_dk), float(p_dk)
 
 def ts_forward_corr(
     x: pd.DataFrame | pd.Series | np.ndarray,
@@ -473,12 +538,14 @@ def ts_forward_corr(
     lag_grids: list | tuple | np.ndarray | range | int | None = None,
     corr_method: str = 'pearson',
     min_obs: int = 50,
+    kernel: str = 'bartlett',
+    maxlags: int | None = None,
+    norm_by_asset: bool = True,
 ) -> pd.DataFrame:
   """Phase-invariant forward correlation between x_{t-lag} and weighted y_{t:t+horizon-1}.
 
-  Supports pd.DataFrame, pd.Series, and 1D/2D np.ndarray inputs, optional `lag_grids`
-  sweep, and pooled (`ALL`) panel correlation with Driscoll-Kraay HAC inference when
-  x and y are multi-column DataFrames.
+  Delegates both individual-series HAC inference and pooled (`ALL`) panel inference
+  to `panel_ols_driscoll_kraay()` (`sm.OLS` + `statsmodels` `cov_nw_groupsum`).
   """
   if weights is None:
     w = np.ones(horizon, dtype=float) / horizon
@@ -487,12 +554,11 @@ def ts_forward_corr(
   else:
     w = np.asarray(weights, dtype=float)
     if w.ndim != 1 or len(w) != horizon:
-      raise ValueError(
-          f"weights must be 'ewm', None, or 1D array of length {horizon}"
-      )
+      raise ValueError(f"weights must be 'ewm', None, or 1D array of length {horizon}")
 
   w_norm = w / w.sum()
   h_eff = 1.0 / float(np.sum(w_norm**2))
+  use_rank = corr_method == 'spearman'
 
   is_both_df = isinstance(x, pd.DataFrame) and isinstance(y, pd.DataFrame)
   x_df = _to_2d_dataframe(x, default_prefix='x')
@@ -505,29 +571,19 @@ def ts_forward_corr(
   elif is_both_df:
     col_names = [c for c in y_df.columns if c in x_df.columns]
     if not col_names:
-      raise ValueError(
-          'No overlapping column names found between DataFrames x and y.'
-      )
+      raise ValueError('No overlapping column names found between DataFrames x and y.')
     pairs = [(col, x_df[col], y_df[col]) for col in col_names]
   else:
     if x_df.shape[1] != y_df.shape[1]:
-      raise ValueError(
-          f'Column count mismatch: x has {x_df.shape[1]} cols, y has'
-          f' {y_df.shape[1]} cols.'
-      )
+      raise ValueError(f'Column count mismatch: x has {x_df.shape[1]} cols, y has {y_df.shape[1]} cols.')
     col_names = list(y_df.columns)
-    pairs = [
-        (col_names[i], x_df.iloc[:, i], y_df.iloc[:, i])
-        for i in range(y_df.shape[1])
-    ]
+    pairs = [(col_names[i], x_df.iloc[:, i], y_df.iloc[:, i]) for i in range(y_df.shape[1])]
 
-  y_fwd_dict = {}
-  x_aligned_dict = {}
+  y_fwd_dict, x_aligned_dict = {}, {}
   for name, x_s, y_s in pairs:
     if not x_s.index.equals(y_s.index):
       aligned = pd.concat([x_s.rename('x'), y_s.rename('y')], axis=1)
-      x_s = aligned['x']
-      y_s = aligned['y']
+      x_s, y_s = aligned['x'], aligned['y']
     x_aligned_dict[name] = x_s
     y_fwd_dict[name] = sum(w_norm[k] * y_s.shift(-k) for k in range(horizon))
 
@@ -546,144 +602,56 @@ def ts_forward_corr(
 
   lag_results = {}
   for lag in lags:
-    records = []
+    records = {}
     x_shift_dict = {}
     for name in col_names:
       x_lag = x_aligned_dict[name].shift(lag)
       x_shift_dict[name] = x_lag
       y_fwd = y_fwd_dict[name]
 
-      joint = pd.DataFrame({'x': x_lag, 'y_fwd': y_fwd}).dropna()
-      n = len(joint)
+      n = int((x_lag.notna() & y_fwd.notna()).sum())
       if n < max(min_obs, horizon * 2):
-        records.append({'Series': name, 'N_obs': int(n)})
         continue
 
-      r_hat, n_obs, n_eff, t_hac, p_hac = _hac_stats_1d(
-          joint['x'].values,
-          joint['y_fwd'].values,
+      _, s_1d = panel_ols_driscoll_kraay(
+          y_panel=y_fwd,
+          x_panel=x_lag,
+          panel=False,
           horizon=horizon,
-          h_eff=h_eff,
-          corr_method=corr_method,
+          maxlags=maxlags,
+          kernel=kernel,
+          norm_by_asset=norm_by_asset,
+          rank=use_rank,
+          add_const=True
       )
-      records.append({
-          'Series': name,
-          'corr': round(r_hat, 4),
-          'N_obs': int(n_obs),
-          'N_eff': round(n_eff, 1),
-          't_stat': round(t_hac, 3),
-          'p_val': round(p_hac, 4),
-      })
+      row = s_1d.loc['X']
+      records[name] = row
 
-    res_df = pd.DataFrame(records).set_index('Series')
+    res_df = pd.concat(records, names=['Series'], axis=1).T
 
-    if len(res_df) > 1 and 'corr' in res_df.columns:
-      valid_r = res_df['corr'].dropna()
-      if len(valid_r) > 1:
-        mean_row = res_df.mean(numeric_only=True).round(4)
-        mean_row['N_obs'] = int(res_df['N_obs'].mean())
-        res_df.loc['MEAN'] = mean_row
-
-    # Pooled ('ALL') stacked correlation when both x and y are multi-column DataFrames
     if is_both_df and len(col_names) > 1:
-      x_shift_panel = pd.DataFrame(x_shift_dict)
-      r_all, n_stack, n_eff_all, t_dk, p_dk = _panel_driscoll_kraay_stats(
-          x_shift_panel[col_names],
-          y_fwd_panel[col_names],
-          horizon=horizon,
-          h_eff=h_eff,
-          corr_method=corr_method,
+      x_shift_panel = pd.DataFrame(x_shift_dict)[col_names]
+      y_panel_sub = y_fwd_panel[col_names]
+      n_stack = int((x_shift_panel.notna() & y_panel_sub.notna()).to_numpy().sum())
+      if n_stack < 10:
+        continue
+      panel_mod, s_dk = panel_ols_driscoll_kraay(
+            y_panel=y_panel_sub,
+            x_panel=x_shift_panel,
+            panel=True,
+            horizon=horizon,
+            maxlags=maxlags,
+            kernel=kernel,
+            norm_by_asset=norm_by_asset,
+            rank=use_rank,
+            add_const=True
       )
-      if not np.isnan(r_all):
-        res_df.loc['ALL'] = {
-            'corr': round(r_all, 4),
-            'N_obs': int(n_stack),
-            'N_eff': round(n_eff_all, 1),
-            't_stat': round(t_dk, 3),
-            'p_val': round(p_dk, 4),
-        }
+      row = s_dk.loc['X']
+      res_df.loc['ALL'] = row
 
     lag_results[lag] = res_df
 
-  if single_lag_mode:
-    return lag_results[0]
-  return pd.concat(lag_results, names=['Lag', 'Series'])
-
-
-
-def cross_sectional_indicator_correlation(
-    indicators_dict: dict[str, pd.DataFrame],
-    currencies: list[str],
-    use_causal_resid: bool = True,
-    trend_span: int = 65,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-  """Computes cross-currency dispersion and pooled cross-indicator correlations."""
-  processed_inds = {}
-  cross_ccy_summary = []
-
-  for ind_name, df in indicators_dict.items():
-    cols = [c for c in currencies if c in df.columns]
-    sub = df[cols].copy()
-    if use_causal_resid:
-      comp, _ = decompose_indicator_causal(sub, trend_span=trend_span)
-      sub = comp['residual']
-
-    z = (sub - sub.rolling(65, min_periods=22).mean()) / sub.rolling(
-        260, min_periods=65
-    ).std()
-    processed_inds[ind_name] = z
-
-    ccy_corr = z.corr()
-    upper_vals = ccy_corr.values[np.triu_indices_from(ccy_corr.values, k=1)]
-    upper_vals = upper_vals[~np.isnan(upper_vals)]
-    cross_ccy_summary.append({
-        'Indicator': ind_name,
-        'Active_CCYs': len(cols),
-        'Mean_CrossCCY_Corr': (
-            round(float(np.mean(upper_vals)), 4) if len(upper_vals) else np.nan
-        ),
-        'Min_CrossCCY_Corr': (
-            round(float(np.min(upper_vals)), 4) if len(upper_vals) else np.nan
-        ),
-        'Max_CrossCCY_Corr': (
-            round(float(np.max(upper_vals)), 4) if len(upper_vals) else np.nan
-        ),
-    })
-
-  panel_df = pd.DataFrame(
-      {ind_name: z_df.stack(dropna=False) for ind_name, z_df in processed_inds.items()}
-  )
-  return pd.DataFrame(cross_ccy_summary).set_index('Indicator'), panel_df.corr()
-
-
-def lead_lag_fx_correlation(
-    indicator_df: pd.DataFrame,
-    fx_ret_fcy: pd.DataFrame,
-    lags: tuple = (-10, -5, -2, -1, 0, 1, 2, 5, 10, 21),
-    horizon: int = 5,
-) -> pd.DataFrame:
-  """Computes Corr(X_{i, t - lag}, R_{i, t-horizon -> t}) across currencies."""
-  fwd_ret = fx_ret_fcy.rolling(horizon).sum()
-  common_cols = [c for c in indicator_df.columns if c in fwd_ret.columns]
-  results = {}
-
-  for lag in lags:
-    lag_corrs = {}
-    for ccy in common_cols:
-      x_shifted = indicator_df[ccy].shift(lag)
-      joint = pd.concat([x_shifted, fwd_ret[ccy]], axis=1).dropna()
-      lag_corrs[ccy] = (
-          joint.iloc[:, 0].corr(joint.iloc[:, 1]) if len(joint) > 100 else np.nan
-      )
-    results[f'Lag_{lag:+d}d'] = lag_corrs
-
-  res_df = pd.DataFrame(results)
-  res_df.loc['G10_Mean'] = res_df.mean()
-  res_df.loc['G10_tStat'] = res_df.drop('G10_Mean').mean() / (
-      res_df.drop('G10_Mean').std()
-      / np.sqrt(res_df.drop('G10_Mean').notna().sum())
-  )
-  return res_df.round(4)
+  return lag_results[0] if single_lag_mode else pd.concat(lag_results, names=['Lag', 'Series'])
 
 
 def cross_correlation(df, ind_name='', n_year=None, min_count_pct=0.25, **kwargs):
@@ -718,8 +686,8 @@ def plot_lead_lag_corr(
 ) -> plt.Axes:
     """Plots cross-sectional boxplots aligned with pooled panel correlation across lags."""
     corr_by_sec = (
-        ll_corr_df['corr']
-        .drop(index=['CrossSec_Mean', 'MEAN', 'ALL'], level='Series', errors='ignore')
+        ll_corr_df['coef']
+        .drop(index=['ALL'], level='Series', errors='ignore')
         .unstack('Lag')
     )
     lags = corr_by_sec.columns
@@ -732,8 +700,8 @@ def plot_lead_lag_corr(
     corr_by_sec.boxplot(ax=ax, positions=positions, widths=0.5, grid=True)
 
     if 'ALL' in ll_corr_df.index.get_level_values('Series'):
-        corr_panel = ll_corr_df['corr'].xs('ALL', level='Series').reindex(lags)
-        pval_panel = ll_corr_df['p_val'].xs('ALL', level='Series').reindex(lags)
+        corr_panel = ll_corr_df['coef'].xs('ALL', level='Series').reindex(lags)
+        pval_panel = ll_corr_df['pval'].xs('ALL', level='Series').reindex(lags)
 
         ax.plot(
             positions,
@@ -773,25 +741,34 @@ def plot_lead_lag_corr(
 
 
 if __name__ == '__main__':
-    def shift(arr, num, fill_value=0):
-        if num > 0:
-            return np.concatenate((np.full(num, fill_value), arr[:-num]))
-        elif num == 0:
-            return arr
-        else:
-            return np.concatenate((arr[-num:], np.full(-num, fill_value)))
+    import strategy as st
+    from pathlib import Path
 
-    rho = 0.05
-    x = np.random.normal(size=30000)
-    z = np.random.normal(size=30000)
-    y = shift(x, 1, fill_value=0) * rho + np.sqrt(1 - rho ** 2) * z
+    DATA_DIR = Path('../data/research')
 
-    hi = pd.DataFrame({'x': x, 'y': y})
-    # hi['x'].shift(1).corr(hi['y']) # match np.corrcoef(shift(x, 1), y)
+    rets_u = pd.read_csv(DATA_DIR / 'rets_u.csv', index_col=0, parse_dates=True)
+    imp_carry_u = pd.read_csv(DATA_DIR / 'ImpCarry3M_ann.csv', index_col=0, parse_dates=True)
+    pair_rets_u = st.create_pair_returns(rets_u, base_ccy='USD')
 
-    fwd_win = 10
-    # r1 = ts_forward_corr(hi['x'].shift(1), hi['y'], horizon=fwd_win)
+    check_valid = rets_u.notna()
+    check_valid['USD'] = True
+    LIBOR = pd.read_csv(DATA_DIR / 'LIBOR.csv', index_col=0, parse_dates=True)[check_valid]
+    OIS = pd.read_csv(DATA_DIR / 'OIS.csv', index_col=0, parse_dates=True)[check_valid]
+    DR = pd.read_csv(DATA_DIR / 'DepositRate.csv', index_col=0, parse_dates=True)[check_valid]
 
-    weights = 'ewm' #'ewm'
-    shift_corrs = ts_forward_corr(x, y, weights=weights, horizon=fwd_win, lag_grids=(-10, 10))
-    print(shift_corrs)
+    LIBOR_carry = st.create_pair_returns(LIBOR, base_ccy='USD')
+    OIS_carry = st.create_pair_returns(OIS, base_ccy='USD')
+    DR_carry = st.create_pair_returns(DR, base_ccy='USD')
+
+    LIBOR_carry_stitch = OIS_carry.combine_first(LIBOR_carry).combine_first(DR_carry)
+    LIBOR_data_source = (OIS_carry * 0 + 1).combine_first(LIBOR_carry * 0 + 2).combine_first(DR_carry * 0 + 3)
+
+    X = LIBOR_carry_stitch.loc['2000':'2010']
+    Y = pair_rets_u.loc['2000':'2010']
+
+    fwd_win = 260
+    lag_grids = range(-260, 260, 65)
+    corr_method = 'pearson'
+    hi = ts_forward_corr(X, Y, horizon=fwd_win, lag_grids=lag_grids,
+                          weights='ewm', corr_method=corr_method, norm_by_asset=True)
+    print(hi)

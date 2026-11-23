@@ -16,6 +16,7 @@ def remove_invalid_signal(sig, shift=1):
         sig_clean.loc[pred_delisted, sec] = np.nan
     return sig_clean
 
+
 def create_pair_returns(
     df: pd.DataFrame,
     leg1: str | list[str] | None = None,
