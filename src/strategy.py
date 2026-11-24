@@ -98,6 +98,41 @@ def macd(df: pd.DataFrame, win: int) -> pd.DataFrame:
 from volatility import to_cov_tensor
 
 
+def stitch_rate_carries(
+    ois_carry: pd.DataFrame,
+    libor_carry: pd.DataFrame,
+    dr_carry: pd.DataFrame,
+) -> dict[str, pd.DataFrame]:
+  """Stitches OIS -> LIBOR -> Deposit pair carries with stitch-free 1-day differencing.
+
+  Taking `.diff()` *within* each rate source before `combine_first()` eliminates
+  artificial level jumps on source switchover days (637 pair-days, median 5.5 bps,
+  up to 79 bps) that otherwise contaminate rolling differences and MACD signals.
+  """
+  carry_stitch = ois_carry.combine_first(libor_carry).combine_first(dr_carry)
+  data_source = (
+      (ois_carry * 0.0 + 1.0)
+      .combine_first(libor_carry * 0.0 + 2.0)
+      .combine_first(dr_carry * 0.0 + 3.0)
+  )
+  diff_clean = (
+      ois_carry.diff()
+      .combine_first(libor_carry.diff())
+      .combine_first(dr_carry.diff())
+  )
+  switchover_mask = data_source.diff().abs() > 0
+  switchover_jumps_bps = carry_stitch.diff().where(switchover_mask) * 100.0
+  normal_diff_bps = carry_stitch.diff().where(~switchover_mask) * 100.0
+
+  return {
+      'carry_stitch': carry_stitch,
+      'data_source': data_source,
+      'diff_clean': diff_clean,
+      'switchover_mask': switchover_mask,
+      'switchover_jumps_bps': switchover_jumps_bps,
+      'normal_diff_bps': normal_diff_bps,
+  }
+
 def build_baseline_carry_signal(
     sig_raw: pd.DataFrame,
     secs: list[str],

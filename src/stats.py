@@ -1,7 +1,9 @@
-"""Causal decomposition, cross-sectional correlation, and lead-lag analysis for G10 FX."""
+"""Causal decomposition, cross-sectional correlation, and lead-lag analysis"""
 
+from collections.abc import Callable
 import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
+import matplotlib.ticker as mtick
 import numpy as np
 import pandas as pd
 import plot
@@ -14,6 +16,17 @@ from statsmodels.stats.weightstats import DescrStatsW
 from statsmodels.tsa.stattools import acf
 from scipy.stats.mstats import winsorize
 
+
+def _apply_clean_style() -> None:
+  """Applies consistent publication-ready matplotlib defaults."""
+  plt.rcParams['font.sans-serif'] = 'DejaVu Sans'
+  plt.rcParams['axes.edgecolor'] = '#cccccc'
+  plt.rcParams['axes.linewidth'] = 0.85
+
+
+# ==============================================================================
+# 1. CAUSAL DECOMPOSITION
+# ==============================================================================
 
 def compute_causal_seasonality(
     series: pd.Series,
@@ -114,12 +127,14 @@ def decompose_indicator_causal(
 
     b_mean = centered_table.mean(axis=0)
     b_std = seasonal.std()
-    if b_std < 1e-7:
+    if pd.isna(b_std) or b_std < 1e-7:
       b_std = np.nan
     season_ir_dict[col] = (b_mean / b_std).fillna(0.0)
 
     valid = pd.concat([y, trend, seasonal, resid], axis=1).dropna()
     valid.columns = ['y', 'T', 'S', 'E']
+    if len(valid) < 5:
+      continue
     var_e = valid['E'].var()
     var_te = (valid['T'] + valid['E']).var()
     var_se = (valid['S'] + valid['E']).var()
@@ -173,6 +188,7 @@ def plot_indicator_decomp(
     figsize: tuple[float, float] = (20, 10),
 ) -> None:
     """Plots a 2x3 dashboard of causal components, seasonal consistency heatmap, and residual ACFs."""
+    _apply_clean_style()
     active_cols = diagnostics.index.tolist()
     trend_df = components['trend']
     seasonal_df = components['seasonal']
@@ -217,13 +233,8 @@ def plot_indicator_decomp(
     ax_trend.set_title(f'Causal Trend (Mean Strength: {mean_t_str:.1f}%)', fontweight='bold')
     ax_trend.set_xlabel('')
     ax_trend.legend(
-        title='Asset (Trend Strength)',
-        title_fontsize=7.5,
-        ncol=3,
-        fontsize=7.5,
-        loc='upper left',
-        frameon=True,
-        framealpha=0.88,
+      title='Asset (Trend Strength)', title_fontsize=7.5, ncol=3,
+      fontsize=7.5, loc='upper left', frameon=True, framealpha=0.88,
     )
     ax_trend.grid(True, alpha=0.3)
 
@@ -246,13 +257,8 @@ def plot_indicator_decomp(
     )
     ax_season.set_xlabel('')
     ax_season.legend(
-        title='Asset (Season Strength)',
-        title_fontsize=7.5,
-        ncol=3,
-        fontsize=7.5,
-        loc='upper right',
-        frameon=True,
-        framealpha=0.88,
+      title='Asset (Season Strength)', title_fontsize=7.5, ncol=3,
+      fontsize=7.5, loc='upper right', frameon=True, framealpha=0.88,
     )
     ax_season.grid(True, alpha=0.3)
 
@@ -326,6 +332,10 @@ def plot_indicator_decomp(
     plt.show()
 
 
+# ==============================================================================
+# 2. DRISCOLL-KRAAY PANEL OLS & FORWARD CORRELATION ENGINE
+# ==============================================================================
+
 def get_ewm_weights(
     span: int,
     backward: bool = True,
@@ -376,7 +386,13 @@ def _resolve_hac_lags(t_len: int, horizon: int, maxlags: int | None, kernel: str
   return max(0, min(nlags, t_len - 1))
 
 
-def _parse_panel_data(x_panel, y_panel, panel):
+def _parse_panel_data(
+    x_panel: pd.DataFrame | pd.Series | dict[str, pd.DataFrame | pd.Series],
+    y_panel: pd.DataFrame | pd.Series,
+    panel: bool,
+    mask: pd.Series | None = None,
+):
+    """Aligns 1D time-series or multi-column panel inputs into clean NumPy arrays."""
     y_df = _to_2d_dataframe(y_panel, default_prefix='Y')
     if isinstance(x_panel, dict):
         x_dict = {k: _to_2d_dataframe(v, default_prefix=k) for k, v in x_panel.items()}
@@ -384,9 +400,15 @@ def _parse_panel_data(x_panel, y_panel, panel):
         x_dict = {'X': _to_2d_dataframe(x_panel, default_prefix='X')}
     x_names = list(x_dict.keys())
 
-    if not panel:
+    is_single_col = (not panel) or (
+      (y_df.shape[1] == 1) and all(df_x.shape[1] == 1 for df_x in x_dict.values())
+    )
+    if is_single_col:
         cols_dict = {'Y': y_df.iloc[:, 0], **{k: df_x.iloc[:, 0] for k, df_x in x_dict.items()}}
-        df_joint = pd.DataFrame(cols_dict).dropna().sort_index()
+        df_joint = pd.DataFrame(cols_dict).sort_index()
+        if mask is not None:
+            df_joint = df_joint.loc[mask.reindex(df_joint.index).fillna(False)]
+        df_joint = df_joint.dropna()
         n_obs = len(df_joint)
         t_unique = n_obs
         time_codes = np.arange(n_obs, dtype=int)
@@ -400,6 +422,9 @@ def _parse_panel_data(x_panel, y_panel, panel):
             common_idx = common_idx.intersection(df_x.index)
             common_cols = [c for c in common_cols if c in df_x.columns]
         common_idx = common_idx.sort_values()
+        if mask is not None:
+            m_al = mask.reindex(common_idx).fillna(False).to_numpy(dtype=bool)
+            common_idx = common_idx[m_al]
 
         Y_mat = y_df.reindex(index=common_idx, columns=common_cols).to_numpy(dtype=float)
         X_mats = [
@@ -425,18 +450,30 @@ def _pct_rank(x):
     return r_norm
 
 
-def _standardize_data(X_arr, y_arr, add_const, entity_codes, norm_by_asset, rank, q_clip=0.01):
+def _zscore_group(v: np.ndarray, groups: np.ndarray) -> np.ndarray:
+    """Within-entity z-score guarding against 1-obs or zero-std entities."""
+    s = pd.Series(v)
+    mu = s.groupby(groups).transform('mean').to_numpy()
+    sd = s.groupby(groups).transform('std').to_numpy()
+    sd = np.where(np.isfinite(sd) & (sd > 1e-12), sd, np.nan)
+    return (v - mu) / sd
+
+
+def _standardize_data(
+    X_arr: np.ndarray,
+    y_arr: np.ndarray,
+    add_const: bool,
+    entity_codes: np.ndarray,
+    norm_by_asset: bool,
+    rank: bool,
+    q_clip: float = 0.01,
+    standardize_for_corr: bool = False,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Winsorizes/ranks and z-scores before OLS so mean=0, std=1 holds strictly."""
     y_arr = np.asarray(y_arr, dtype=float).copy()
     X_arr = np.asarray(X_arr, dtype=float).copy()
 
-    def _zscore_group(v: np.ndarray, groups: np.ndarray) -> np.ndarray:
-        s = pd.Series(v)
-        mu = s.groupby(groups).transform('mean').to_numpy()
-        sd = s.groupby(groups).transform('std').to_numpy()
-        sd = np.where(np.isfinite(sd) & (sd > 1e-12), sd, np.nan)
-        return (v - mu) / sd
-
-    # 1. Rank or winsorize BEFORE final z-scoring so post-transform mean=0, std=1 holds
+    # 1. Rank or winsorize BEFORE final z-scoring so OLS slope equals exact correlation
     if rank:
         if norm_by_asset:
             y_arr = pd.Series(y_arr).groupby(entity_codes).rank().to_numpy(dtype=float)
@@ -460,11 +497,11 @@ def _standardize_data(X_arr, y_arr, add_const, entity_codes, norm_by_asset, rank
             X_arr[:, j] = _zscore_group(X_arr[:, j], entity_codes)
         add_const = False
     else:
-        y_sd = y_arr.std(ddof=1)
-        y_arr = (y_arr - y_arr.mean()) / (y_sd if y_sd > 1e-12 else np.nan)
+        y_sd = float(np.nanstd(y_arr, ddof=1))
+        y_arr = (y_arr - float(np.nanmean(y_arr))) / (y_sd if y_sd > 1e-12 else np.nan)
         for j in range(X_arr.shape[1]):
-            x_sd = X_arr[:, j].std(ddof=1)
-            X_arr[:, j] = (X_arr[:, j] - X_arr[:, j].mean()) / (x_sd if x_sd > 1e-12 else np.nan)
+            x_sd = float(np.nanstd(X_arr[:, j], ddof=1))
+            X_arr[:, j] = (X_arr[:, j] - float(np.nanmean(X_arr[:, j]))) / (x_sd if x_sd > 1e-12 else np.nan)
         add_const = True
 
     return X_arr, y_arr, add_const
@@ -480,18 +517,48 @@ def panel_ols_driscoll_kraay(
     add_const: bool = True,
     norm_by_asset: bool = True,
     rank: bool = False,
+    q_clip: float = 0.01,
+    standardize_for_corr: bool = False,
     use_correction: str | bool | None = None,
+    use_t: bool = True,
+    mask: pd.Series | None = None,
 ) -> tuple[sm.regression.linear_model.RegressionResultsWrapper, pd.DataFrame]:
-  """Fits 1D time-series or pooled/FE panel OLS with statsmodels Driscoll-Kraay SEs."""
-  X_arr, y_arr, n_obs, t_unique, time_codes, entity_codes, x_names = _parse_panel_data(x_panel, y_panel, panel)
+  """Fits 1D time-series or pooled/FE panel OLS with statsmodels Driscoll-Kraay SEs.
+
+  Calls `sw.cov_nw_groupsum` directly (fitting `sm.OLS` only once) to avoid the
+  statsmodels 0.14 `hac-groupsum` NaN p-value bug on date-sorted panels and to
+  guard against finite-sample non-PSD variance under `kernel='uniform'`.
+  """
+  X_arr, y_arr, n_obs, t_unique, time_codes, entity_codes, x_names = _parse_panel_data(
+      x_panel, y_panel, panel, mask=mask
+  )
 
   if n_obs < 3:
     raise ValueError(f'Insufficient joint observations ({n_obs}) for panel OLS.')
 
-  X_arr, y_arr, add_const = _standardize_data(X_arr, y_arr, add_const=add_const, rank=rank,
-                                              entity_codes=entity_codes, norm_by_asset=norm_by_asset)
+  X_arr, y_arr, add_const = _standardize_data(
+      X_arr,
+      y_arr,
+      add_const=add_const,
+      entity_codes=entity_codes,
+      norm_by_asset=norm_by_asset,
+      rank=rank,
+      q_clip=q_clip,
+      standardize_for_corr=standardize_for_corr,
+  )
 
-  # Perform OLS
+  # Drop rows made non-finite by 1-obs or zero-std entities
+  good = np.isfinite(y_arr) & np.all(np.isfinite(X_arr), axis=1)
+  if not np.all(good):
+    y_arr = y_arr[good]
+    X_arr = X_arr[good]
+    time_codes = time_codes[good]
+    _, time_codes = np.unique(time_codes, return_inverse=True)
+    n_obs = len(y_arr)
+    t_unique = int(time_codes.max() + 1) if n_obs else 0
+    if n_obs < 3:
+      raise ValueError(f'Insufficient valid observations ({n_obs}) after standardization.')
+
   X_df = pd.DataFrame(X_arr, columns=x_names)
   if add_const:
     X_df = sm.add_constant(X_df, has_constant='add')
@@ -541,23 +608,32 @@ def ts_forward_corr(
     kernel: str = 'bartlett',
     maxlags: int | None = None,
     norm_by_asset: bool = True,
+    q_clip: float = 0.01,
+    use_t: bool = True,
+    mask: pd.Series | None = None,
 ) -> pd.DataFrame:
   """Phase-invariant forward correlation between x_{t-lag} and weighted y_{t:t+horizon-1}.
 
   Delegates both individual-series HAC inference and pooled (`ALL`) panel inference
   to `panel_ols_driscoll_kraay()` (`sm.OLS` + `statsmodels` `cov_nw_groupsum`).
+
+  Notes
+  -----
+  - `Lag >= 1` is strictly causal (x_{t-lag} predicting future returns r_{t..t+H-1}).
+  - `Lag < 0` tests reverse causality (spot returns leading future x_{t+|lag|}).
+  - `weights='equal'` (or `None`) computes true equal-weighted cumulative forward returns,
+    matching UIP theory; `weights='ewm'` applies exponentially decaying forward weights.
   """
-  if weights is None:
+  if weights is None or (isinstance(weights, str) and weights.lower() == 'equal'):
     w = np.ones(horizon, dtype=float) / horizon
   elif isinstance(weights, str) and weights.lower() == 'ewm':
     w = get_ewm_weights(span=horizon, backward=False)
   else:
     w = np.asarray(weights, dtype=float)
     if w.ndim != 1 or len(w) != horizon:
-      raise ValueError(f"weights must be 'ewm', None, or 1D array of length {horizon}")
+      raise ValueError(f"weights must be 'equal', 'ewm', None, or 1D array of length {horizon}")
 
   w_norm = w / w.sum()
-  h_eff = 1.0 / float(np.sum(w_norm**2))
   use_rank = corr_method == 'spearman'
 
   is_both_df = isinstance(x, pd.DataFrame) and isinstance(y, pd.DataFrame)
@@ -592,14 +668,15 @@ def ts_forward_corr(
   single_lag_mode = lag_grids is None
   if lag_grids is None:
     lags = [0]
+  elif isinstance(lag_grids, (int, np.integer)):
+    lags = [int(lag_grids)]
   elif isinstance(lag_grids, tuple):
     assert len(lag_grids) == 2
-    lags = range(lag_grids[0], lag_grids[1])
+    lags = list(range(int(lag_grids[0]), int(lag_grids[1])))
   else:
-    lags = lag_grids
-  if not isinstance(lags, list):
-    lags = [int(l) for l in lags]
+    lags = [int(l) for l in lag_grids]
 
+  out_cols = ['coef', 'se', 'tval', 'pval', 'nlags', 'T_periods', 'N_obs', 'N_eff']
   lag_results = {}
   for lag in lags:
     records = {}
@@ -609,8 +686,10 @@ def ts_forward_corr(
       x_shift_dict[name] = x_lag
       y_fwd = y_fwd_dict[name]
 
-      n = int((x_lag.notna() & y_fwd.notna()).sum())
-      if n < max(min_obs, horizon * 2):
+      valid_pair = x_lag.notna() & y_fwd.notna()
+      if mask is not None:
+        valid_pair &= mask.reindex(x_lag.index).fillna(False)
+      if int(valid_pair.sum()) < max(min_obs, horizon * 2):
         continue
 
       _, s_1d = panel_ols_driscoll_kraay(
@@ -622,20 +701,28 @@ def ts_forward_corr(
           kernel=kernel,
           norm_by_asset=norm_by_asset,
           rank=use_rank,
-          add_const=True
+          q_clip=q_clip,
+          standardize_for_corr=True,
+          add_const=True,
+          use_t=use_t,
+          mask=mask,
       )
-      row = s_1d.loc['X']
-      records[name] = row
+      records[name] = s_1d.loc['X']
 
-    res_df = pd.concat(records, names=['Series'], axis=1).T
+    if records:
+      res_df = pd.concat(records, names=['Series'], axis=1).T
+    else:
+      res_df = pd.DataFrame(columns=out_cols)
+      res_df.index.name = 'Series'
 
     if is_both_df and len(col_names) > 1:
       x_shift_panel = pd.DataFrame(x_shift_dict)[col_names]
       y_panel_sub = y_fwd_panel[col_names]
-      n_stack = int((x_shift_panel.notna() & y_panel_sub.notna()).to_numpy().sum())
-      if n_stack < 10:
-        continue
-      panel_mod, s_dk = panel_ols_driscoll_kraay(
+      valid_mat = x_shift_panel.notna() & y_panel_sub.notna()
+      if mask is not None:
+        valid_mat = valid_mat.loc[mask.reindex(valid_mat.index).fillna(False)]
+      if int(valid_mat.to_numpy().sum()) >= max(min_obs, 10):
+        _, s_dk = panel_ols_driscoll_kraay(
             y_panel=y_panel_sub,
             x_panel=x_shift_panel,
             panel=True,
@@ -644,17 +731,125 @@ def ts_forward_corr(
             kernel=kernel,
             norm_by_asset=norm_by_asset,
             rank=use_rank,
-            add_const=True
-      )
-      row = s_dk.loc['X']
-      res_df.loc['ALL'] = row
+            q_clip=q_clip,
+            standardize_for_corr=True,
+            add_const=True,
+            use_t=use_t,
+            mask=mask,
+        )
+        res_df.loc['ALL'] = s_dk.loc['X']
 
     lag_results[lag] = res_df
 
   return lag_results[0] if single_lag_mode else pd.concat(lag_results, names=['Lag', 'Series'])
 
 
+# ==============================================================================
+# 3. STITCH-FREE RATE DIFFERENCING & LIBOR-OIS / UIP / CIP DIAGNOSTICS
+# ==============================================================================
+
+
+def dk_corr_summary(
+    x_df: pd.DataFrame,
+    y_df: pd.DataFrame,
+    horizon: int = 65,
+    start: str | None = None,
+    end: str | None = None,
+    cols: list[str] | None = None,
+    mask: pd.Series | None = None,
+    weights: str = 'equal',
+    lag: int = 1,
+    norm_by_asset: bool = True,
+    method: str = 'pearson',
+) -> dict[str, float | int] | None:
+  """Fast pooled Driscoll-Kraay correlation + cross-pair IQR diagnostics at a single lag."""
+  if cols is None:
+    cols = [c for c in y_df.columns if c in x_df.columns]
+  if weights == 'ewm':
+    w = get_ewm_weights(span=horizon, backward=False)
+    y_fwd = pd.DataFrame({c: sum(w[k] * y_df[c].shift(-k) for k in range(horizon)) for c in cols})
+  else:
+    y_fwd = pd.DataFrame({
+        c: y_df[c].rolling(horizon, min_periods=horizon).mean().shift(-(horizon - 1))
+        for c in cols
+    })
+
+  x_s = x_df[cols].shift(lag)
+  y_s = y_fwd[cols]
+  if start is not None or end is not None:
+    x_s = x_s.loc[start:end]
+    y_s = y_s.loc[start:end]
+  if mask is not None:
+    m = mask.reindex(x_s.index).fillna(False)
+    x_s = x_s.loc[m]
+    y_s = y_s.loc[m]
+
+  xy = pd.concat({'X': x_s.stack(), 'Y': y_s.stack()}, axis=1).dropna().sort_index(level=0)
+  if len(xy) < 100:
+    return None
+
+  tc, ud = pd.factorize(xy.index.get_level_values(0), sort=True)
+  ec = xy.index.get_level_values(1)
+  xv, yv = xy['X'].values.copy(), xy['Y'].values.copy()
+
+  if method == 'spearman':
+    if norm_by_asset:
+      xv = pd.Series(xv).groupby(ec).rank().to_numpy(dtype=float)
+      yv = pd.Series(yv).groupby(ec).rank().to_numpy(dtype=float)
+    else:
+      xv = stats.rankdata(xv)
+      yv = stats.rankdata(yv)
+
+  if norm_by_asset:
+    xv = _zscore_group(xv, ec)
+    yv = _zscore_group(yv, ec)
+    ok = np.isfinite(xv) & np.isfinite(yv)
+    xv, yv, tc, ec_ok = xv[ok], yv[ok], tc[ok], ec[ok]
+    _, tc = np.unique(tc, return_inverse=True)
+    t_u = int(tc.max() + 1) if len(tc) else 0
+  else:
+    ec_ok = ec
+    xv = (xv - xv.mean()) / xv.std(ddof=1)
+    yv = (yv - yv.mean()) / yv.std(ddof=1)
+    t_u = len(ud)
+
+  if len(xv) < 50 or t_u < 5:
+    return None
+
+  ols = sm.OLS(yv, sm.add_constant(xv)).fit()
+  nlags = _resolve_hac_lags(t_u, horizon=horizon, maxlags=None, kernel='bartlett')
+  cov_dk = sw.cov_nw_groupsum(
+      ols, nlags=nlags, time=tc, weights_func=sw.weights_bartlett, use_correction='hac'
+  )
+  r = float(ols.params[1])
+  se = float(np.sqrt(max(cov_dk[1, 1], 1e-12)))
+  t_val = r / se
+  df_eff = max(t_u / max(float(horizon), 1.0) - 2.0, 1.0)
+  p_t = float(2.0 * (1.0 - stats.t.cdf(abs(t_val), df=df_eff)))
+
+  df_xy = pd.DataFrame({'x': xv, 'y': yv, 'e': ec_ok})
+  per_c = df_xy.groupby('e')[['x', 'y']].apply(
+      lambda g: g['x'].corr(g['y']) if len(g) > 60 else np.nan
+  ).dropna()
+
+  return {
+      'r': r,
+      'se': se,
+      't': t_val,
+      'p_t': p_t,
+      'T': t_u,
+      'q25': float(per_c.quantile(0.25)) if len(per_c) else np.nan,
+      'q50': float(per_c.median()) if len(per_c) else np.nan,
+      'q75': float(per_c.quantile(0.75)) if len(per_c) else np.nan,
+  }
+
+
+# ==============================================================================
+# 4. CROSS-SECTIONAL & LEAD-LAG PLOTTING + BEAUTIFIED DIAGNOSTIC DASHBOARDS
+# ==============================================================================
+
 def cross_correlation(df, ind_name='', n_year=None, min_count_pct=0.25, **kwargs):
+    """Plots clustered cross-sectional correlation heatmaps over full or chunked periods."""
     df = df.dropna(how='all')
     df_mean = df.rolling(520, min_periods=260).mean()
     df_vol = df.rolling(520, min_periods=260).std()
@@ -663,7 +858,10 @@ def cross_correlation(df, ind_name='', n_year=None, min_count_pct=0.25, **kwargs
     dist_mat_full_sample = 1 - df_norm.corr().abs()
 
     if n_year is not None:
-        df_dict = {f'{k}-{k + n_year - 1}': v for k, v in df_norm.groupby(df_norm.index.year // n_year * n_year)}
+        df_dict = {
+        f'{k}-{k + n_year - 1}': v
+        for k, v in df_norm.groupby(df_norm.index.year // n_year * n_year)
+        }
     else:
         df_dict = {'Full Sample': df_norm}
 
@@ -681,58 +879,62 @@ def plot_lead_lag_corr(
     ll_corr_df: pd.DataFrame,
     title: str = 'Lead-Lag Forward Correlation',
     alpha: float = 0.05,
-    figsize: tuple[float, float] = (16, 6),
+    show_boxes: bool = False,
+    figsize: tuple[float, float] = (15, 5.4),
     ax: plt.Axes | None = None,
 ) -> plt.Axes:
-    """Plots cross-sectional boxplots aligned with pooled panel correlation across lags."""
+    """Beautified lead-lag plot with reverse-causality vs causal shading, IQR ribbon, and DK p-values."""
+    _apply_clean_style()
     corr_by_sec = (
-        ll_corr_df['coef']
-        .drop(index=['ALL'], level='Series', errors='ignore')
-        .unstack('Lag')
+    ll_corr_df['coef']
+    .drop(index=['ALL', 'MEAN', 'CrossSec_Mean'], level='Series', errors='ignore')
+    .unstack('Lag')
     )
-    lags = corr_by_sec.columns
-    positions = np.arange(1, len(lags) + 1)
+    lags = np.array([int(l) if float(l).is_integer() else float(l) for l in corr_by_sec.columns])
 
     standalone = ax is None
     if standalone:
         fig, ax = plt.subplots(figsize=figsize)
+        fig.patch.set_facecolor('white')
 
-    corr_by_sec.boxplot(ax=ax, positions=positions, widths=0.5, grid=True)
+    # Shade Lag < 0 (reverse causality) vs Lag >= 1 (causal predictive)
+    if lags.min() < 0:
+        ax.axvspan(lags.min(), 0, color='#95a5a6', alpha=0.10)
+    if lags.max() >= 1:
+        ax.axvspan(1, lags.max(), color='#1b9e77', alpha=0.06)
+    if lags.min() <= 0 <= lags.max():
+        ax.axvline(0.5, color='#333333', ls='--', lw=1.1)
+    ax.axhline(0, color='black', lw=0.9)
+
+    if show_boxes:
+        widths = max((lags.max() - lags.min()) / max(len(lags) * 2.2, 1), 0.4)
+        corr_by_sec.boxplot(ax=ax, positions=lags, widths=widths, grid=False)
+    else:
+        q25 = corr_by_sec.quantile(0.25, axis=0).values
+        q50 = corr_by_sec.median(axis=0).values
+        q75 = corr_by_sec.quantile(0.75, axis=0).values
+        ax.fill_between(lags, q25, q75, color='#2e86c1', alpha=0.18, label='Cross-Pair IQR (25th–75th)')
+        ax.plot(lags, q50, color='#2e86c1', ls=':', lw=1.4, label='Cross-Pair Median')
 
     if 'ALL' in ll_corr_df.index.get_level_values('Series'):
-        corr_panel = ll_corr_df['coef'].xs('ALL', level='Series').reindex(lags)
-        pval_panel = ll_corr_df['pval'].xs('ALL', level='Series').reindex(lags)
-
-        ax.plot(
-            positions,
-            corr_panel.values,
-            color='#d62728',
-            marker='o',
-            markersize=6,
-            linewidth=2.0,
-            label=f'Panel Corr (ALL, p < {alpha:g})',
-            zorder=5,
+        corr_panel = ll_corr_df['coef'].xs('ALL', level='Series').reindex(corr_by_sec.columns).values
+        pval_panel = ll_corr_df['pval'].xs('ALL', level='Series').reindex(corr_by_sec.columns).values
+        ax.plot(lags, corr_panel, color='#c0392b', lw=2.3, zorder=5, label=f'Pooled Panel (ALL, DK $p < {alpha:g}$)')
+        sig = pval_panel < alpha
+    if sig.any():
+        ax.scatter(lags[sig], corr_panel[sig], color='#c0392b', s=46, zorder=6)
+    if (~sig).any():
+        ax.scatter(
+          lags[~sig], corr_panel[~sig], facecolors='white', edgecolors='#c0392b',
+          s=44, lw=1.5, zorder=6, label=f'DK $p \\geq {alpha:g}$',
         )
-        insig = pval_panel.values >= alpha
-        if insig.any():
-            ax.scatter(
-                positions[insig],
-                corr_panel.values[insig],
-                facecolors='white',
-                edgecolors='#d62728',
-                s=45,
-                linewidth=1.5,
-                zorder=6,
-                label=f'p >= {alpha:g}',
-            )
-        ax.legend(loc='upper right', frameon=True)
 
-    ax.set_xticks(positions)
-    ax.set_xticklabels([int(lag) if float(lag).is_integer() else lag for lag in lags])
-    ax.axhline(0, color='black', linestyle='--', linewidth=1.0)
-    ax.set_xlabel('Lag (Trading Days)')
-    ax.set_ylabel('Forward Correlation')
-    ax.set_title(title, fontweight='bold')
+    ax.set_xlabel('Lag (Trading Days: $X_{t-\\mathrm{lag}}$ vs. Forward Spot $r_{t \\to t+H-1}$)')
+    ax.set_ylabel('Forward Correlation ($r$)')
+    ax.set_title(title, fontsize=11.5, fontweight='bold')
+    ax.legend(loc='upper right', fontsize=8.5, frameon=True, facecolor='#f8f9fa')
+    ax.grid(True, ls='--', alpha=0.35)
+    sns.despine(ax=ax)
 
     if standalone:
         plt.tight_layout()
