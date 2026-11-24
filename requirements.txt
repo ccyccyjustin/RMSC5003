@@ -1,0 +1,10 @@
+pandas<3
+numpy
+scipy
+statsmodels
+matplotlib
+seaborn
+pyyaml
+openpyxl
+pandas_market_calendars
+jupyter
