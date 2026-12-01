@@ -161,7 +161,7 @@ def norm_port(returns_dict, target_vol=0.1, vol_span=60, min_vol_obs=20):
 
 def plot_backtest_dashboard(
     returns_dict: dict[str, pd.Series] | pd.DataFrame,
-    target_vol: None,
+    target_vol: float = 0.1,
     portfolio_vol_kwargs: dict = {},
     plot_kwargs: list[str | tuple] | None = None,
     bar_keys: list[str] | None = None,
@@ -483,3 +483,11 @@ def plot_carry_spot_pnl(carry_pnl, spot_pnl):
     plt.tight_layout(rect=[0, 0, 1, 0.97])
     plt.savefig('../output/factor_pnl_carry_vs_spot.png', dpi=150, bbox_inches='tight')
     plt.show()
+
+def turnover(sig, win=260):
+    d = 0.5 * sig.diff().abs().sum(axis=1) / sig.abs().sum(axis=1)
+    tov = d.rolling(win, min_periods=win//3).median()
+    return tov
+
+def holding_period(sig, win=260):
+    return 1 / turnover(sig, win)

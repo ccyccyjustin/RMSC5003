@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import utils as ut
 import os
+from volatility import to_cov_tensor
 
 cfg = ut.load_yml(os.path.dirname(__file__) + '/../config.yml')
 
@@ -95,7 +96,14 @@ def macd(df: pd.DataFrame, win: int) -> pd.DataFrame:
     slow = df.rolling(win * 3, min_periods=win).mean()
     return fast - slow
 
-from volatility import to_cov_tensor
+
+def zscore(df: pd.DataFrame, win: int) -> pd.DataFrame:
+    """Simple moving-average convergence/divergence indicator."""
+    mu = df.ewm(span=win, min_periods=win//3).mean()
+    sigma = df.ewm(span=win, min_periods=win//3).std()
+    z = (df - mu) / sigma
+    z = z[df.ffill(limit=win//3).notna()]
+    return z
 
 
 def stitch_rate_carries(

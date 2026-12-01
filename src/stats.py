@@ -3,7 +3,6 @@
 from collections.abc import Callable
 import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
-import matplotlib.ticker as mtick
 import numpy as np
 import pandas as pd
 import plot
@@ -15,7 +14,7 @@ from statsmodels.stats.diagnostic import acorr_ljungbox
 from statsmodels.stats.weightstats import DescrStatsW
 from statsmodels.tsa.stattools import acf
 from scipy.stats.mstats import winsorize
-
+from typing import Any, Mapping, Sequence
 
 def _apply_clean_style() -> None:
   """Applies consistent publication-ready matplotlib defaults."""
@@ -333,7 +332,7 @@ def plot_indicator_decomp(
 
 
 # ==============================================================================
-# 2. DRISCOLL-KRAAY PANEL OLS & FORWARD CORRELATION ENGINE
+# 2. EWM Functions
 # ==============================================================================
 
 def get_ewm_weights(
@@ -352,6 +351,58 @@ def get_ewm_weights(
   w = w / w.sum()
   return w
 
+
+def get_fwd_weights(horizon, weights):
+    if weights is None or (isinstance(weights, str) and weights.lower() == 'equal'):
+        w = np.ones(horizon, dtype=float) / horizon
+    elif isinstance(weights, str) and weights.lower() == 'ewm':
+        w = get_ewm_weights(span=horizon, backward=False)
+    else:
+        w = np.asarray(weights, dtype=float)
+        if w.ndim != 1 or len(w) != horizon:
+            raise ValueError(f"weights must be 'equal', 'ewm', None, or 1D array of length {horizon}")
+
+    w_norm = w / w.sum()
+    return w_norm
+
+
+def compute_fwd_mean(
+    y: pd.DataFrame | pd.Series | np.ndarray,
+    horizon: int = 10,
+    weights: str | np.ndarray | list | None = 'ewm',
+):
+    w_norm = get_fwd_weights(horizon, weights)
+    return sum(w_norm[k] * y.shift(-k) for k in range(horizon))
+
+
+def compute_fwd_var(y, h, weights='ewm'):
+    w = get_fwd_weights(h, weights)
+    V2 = np.sum(w ** 2)
+    m1 = compute_fwd_mean(y, h, weights)
+    m2 = compute_fwd_mean(y ** 2, h, weights)
+
+    y_fwd_var = (m2 - m1 ** 2) / (1.0 - V2)
+    return y_fwd_var
+
+
+def compute_fwd_skew(y, h, weights='ewm'):
+    w = get_fwd_weights(h, weights)
+    V2, V3 = np.sum(w ** 2), np.sum(w ** 3)
+    bias_corr = (1.0 - V2) ** 1.5 / (1.0 - 3.0 * V2 + 2.0 * V3)
+
+    m1 = compute_fwd_mean(y, h, weights)
+    m2 = compute_fwd_mean(y ** 2, h, weights)
+    m3 = compute_fwd_mean(y ** 3, h, weights)
+
+    var_fwd = (m2 - m1 ** 2)
+    cm3_fwd = m3 - 3 * m1 * m2 + 2 * (m1 ** 3)
+
+    y_fwd_skew = (cm3_fwd / (var_fwd ** 1.5)) * bias_corr
+    return y_fwd_skew
+
+# ==============================================================================
+# 2. DRISCOLL-KRAAY PANEL OLS & FORWARD CORRELATION ENGINE
+# ==============================================================================
 
 def _to_2d_dataframe(
     arr: pd.DataFrame | pd.Series | np.ndarray, default_prefix: str = 'col'
@@ -443,6 +494,7 @@ def _parse_panel_data(
         n_obs = len(y_arr)
     return X_arr, y_arr, n_obs, t_unique, time_codes, entity_codes, x_names
 
+
 def _pct_rank(x):
     r = stats.rankdata(x)
     r_norm = (r - np.min(r)) / (np.max(r) - np.min(r)) * 2
@@ -462,13 +514,11 @@ def _zscore_group(v: np.ndarray, groups: np.ndarray) -> np.ndarray:
 def _standardize_data(
     X_arr: np.ndarray,
     y_arr: np.ndarray,
-    add_const: bool,
     entity_codes: np.ndarray,
     norm_by_asset: bool,
     rank: bool,
-    q_clip: float = 0.01,
-    standardize_for_corr: bool = False,
-) -> tuple[np.ndarray, np.ndarray, bool]:
+    q_clip: float = 0.00,
+) -> tuple[np.ndarray, np.ndarray]:
     """Winsorizes/ranks and z-scores before OLS so mean=0, std=1 holds strictly."""
     y_arr = np.asarray(y_arr, dtype=float).copy()
     X_arr = np.asarray(X_arr, dtype=float).copy()
@@ -484,27 +534,24 @@ def _standardize_data(
             for j in range(X_arr.shape[1]):
                 X_arr[:, j] = stats.rankdata(X_arr[:, j])
     else:
-        y_arr = np.asarray(winsorize(y_arr, limits=[q_clip, q_clip], nan_policy='omit'), dtype=float)
         for j in range(X_arr.shape[1]):
             X_arr[:, j] = np.asarray(
                 winsorize(X_arr[:, j], limits=[q_clip, q_clip], nan_policy='omit'), dtype=float
             )
 
-    # 2. Standardize per entity (removes entity FE + unit scale) or pooled (so OLS slope == corr)
-    if norm_by_asset:
-        y_arr = _zscore_group(y_arr, entity_codes)
-        for j in range(X_arr.shape[1]):
-            X_arr[:, j] = _zscore_group(X_arr[:, j], entity_codes)
-        add_const = False
-    else:
-        y_sd = float(np.nanstd(y_arr, ddof=1))
-        y_arr = (y_arr - float(np.nanmean(y_arr))) / (y_sd if y_sd > 1e-12 else np.nan)
-        for j in range(X_arr.shape[1]):
-            x_sd = float(np.nanstd(X_arr[:, j], ddof=1))
-            X_arr[:, j] = (X_arr[:, j] - float(np.nanmean(X_arr[:, j]))) / (x_sd if x_sd > 1e-12 else np.nan)
-        add_const = True
+        # 2. Standardize per entity (removes entity FE + unit scale) or pooled (so OLS slope == corr)
+        if norm_by_asset:
+            y_arr = _zscore_group(y_arr, entity_codes)
+            for j in range(X_arr.shape[1]):
+                X_arr[:, j] = _zscore_group(X_arr[:, j], entity_codes)
+        else:
+            y_sd = float(np.nanstd(y_arr, ddof=1))
+            y_arr = (y_arr - float(np.nanmean(y_arr))) / (y_sd if y_sd > 1e-12 else np.nan)
+            for j in range(X_arr.shape[1]):
+                x_sd = float(np.nanstd(X_arr[:, j], ddof=1))
+                X_arr[:, j] = (X_arr[:, j] - float(np.nanmean(X_arr[:, j]))) / (x_sd if x_sd > 1e-12 else np.nan)
 
-    return X_arr, y_arr, add_const
+    return X_arr, y_arr
 
 
 def panel_ols_driscoll_kraay(
@@ -514,13 +561,10 @@ def panel_ols_driscoll_kraay(
     horizon: int = 1,
     maxlags: int | None = None,
     kernel: str = 'bartlett',
-    add_const: bool = True,
     norm_by_asset: bool = True,
     rank: bool = False,
-    q_clip: float = 0.01,
-    standardize_for_corr: bool = False,
+    q_clip: float = 0.00,
     use_correction: str | bool | None = None,
-    use_t: bool = True,
     mask: pd.Series | None = None,
 ) -> tuple[sm.regression.linear_model.RegressionResultsWrapper, pd.DataFrame]:
   """Fits 1D time-series or pooled/FE panel OLS with statsmodels Driscoll-Kraay SEs.
@@ -536,15 +580,13 @@ def panel_ols_driscoll_kraay(
   if n_obs < 3:
     raise ValueError(f'Insufficient joint observations ({n_obs}) for panel OLS.')
 
-  X_arr, y_arr, add_const = _standardize_data(
+  X_arr, y_arr = _standardize_data(
       X_arr,
       y_arr,
-      add_const=add_const,
       entity_codes=entity_codes,
       norm_by_asset=norm_by_asset,
       rank=rank,
       q_clip=q_clip,
-      standardize_for_corr=standardize_for_corr,
   )
 
   # Drop rows made non-finite by 1-obs or zero-std entities
@@ -560,8 +602,7 @@ def panel_ols_driscoll_kraay(
       raise ValueError(f'Insufficient valid observations ({n_obs}) after standardization.')
 
   X_df = pd.DataFrame(X_arr, columns=x_names)
-  if add_const:
-    X_df = sm.add_constant(X_df, has_constant='add')
+  X_df = sm.add_constant(X_df, has_constant='add')
 
   nlags = _resolve_hac_lags(t_unique, horizon=horizon, maxlags=maxlags, kernel=kernel)
   weights_func = sw.kernel_dict[kernel]
@@ -597,10 +638,64 @@ def panel_ols_driscoll_kraay(
   return hac_res, summary_df
 
 
+def _get_lags(lag_grids):
+    if lag_grids is None:
+        lags = [0]
+    elif isinstance(lag_grids, (int, np.integer)):
+        lags = [int(lag_grids)]
+    elif isinstance(lag_grids, tuple):
+        assert len(lag_grids) == 2
+        lags = list(range(int(lag_grids[0]), int(lag_grids[1])))
+    else:
+        lags = [int(l) for l in lag_grids]
+    return lags
+
+
+def align_fwd_target(x: pd.DataFrame | pd.Series | np.ndarray,
+    y: pd.DataFrame | pd.Series | np.ndarray,
+    horizon: int = 10,
+    target: str = 'mean',
+    weights: str | np.ndarray | list | None = 'ewm'
+):
+    is_both_df = isinstance(x, pd.DataFrame) and isinstance(y, pd.DataFrame)
+    x_df = _to_2d_dataframe(x, default_prefix='x')
+    y_df = _to_2d_dataframe(y, default_prefix='y')
+
+    if x_df.shape[1] == 1 and y_df.shape[1] >= 1:
+        x_single = x_df.iloc[:, 0]
+        col_names = list(y_df.columns)
+        pairs = [(col, x_single, y_df[col]) for col in col_names]
+    elif is_both_df:
+        col_names = [c for c in y_df.columns if c in x_df.columns]
+        if not col_names:
+            raise ValueError('No overlapping column names found between DataFrames x and y.')
+        pairs = [(col, x_df[col], y_df[col]) for col in col_names]
+    else:
+        if x_df.shape[1] != y_df.shape[1]:
+            raise ValueError(f'Column count mismatch: x has {x_df.shape[1]} cols, y has {y_df.shape[1]} cols.')
+        col_names = list(y_df.columns)
+        pairs = [(col_names[i], x_df.iloc[:, i], y_df.iloc[:, i]) for i in range(y_df.shape[1])]
+
+    assert target in ['mean', 'var', 'skew']
+    fwd_func = {'mean': compute_fwd_mean, 'var': compute_fwd_var, 'skew': compute_fwd_skew}
+    y_fwd_dict, x_aligned_dict = {}, {}
+    for name, x_s, y_s in pairs:
+        if not x_s.index.equals(y_s.index):
+            aligned = pd.concat([x_s.rename('x'), y_s.rename('y')], axis=1)
+            x_s, y_s = aligned['x'], aligned['y']
+        x_aligned_dict[name] = x_s
+        y_fwd_dict[name] = fwd_func[target](y_s, horizon, weights)
+
+    x_aligned_dict = pd.DataFrame(x_aligned_dict)
+    y_fwd_panel = pd.DataFrame(y_fwd_dict)
+    return x_aligned_dict, y_fwd_panel
+
+
 def ts_forward_corr(
     x: pd.DataFrame | pd.Series | np.ndarray,
     y: pd.DataFrame | pd.Series | np.ndarray,
     horizon: int = 10,
+    target: str = 'mean',
     weights: str | np.ndarray | list | None = 'ewm',
     lag_grids: list | tuple | np.ndarray | range | int | None = None,
     corr_method: str = 'pearson',
@@ -608,10 +703,9 @@ def ts_forward_corr(
     kernel: str = 'bartlett',
     maxlags: int | None = None,
     norm_by_asset: bool = True,
-    q_clip: float = 0.01,
-    use_t: bool = True,
+    q_clip: float = 0.00,
     mask: pd.Series | None = None,
-) -> pd.DataFrame:
+) -> [pd.DataFrame, dict]:
   """Phase-invariant forward correlation between x_{t-lag} and weighted y_{t:t+horizon-1}.
 
   Delegates both individual-series HAC inference and pooled (`ALL`) panel inference
@@ -624,67 +718,23 @@ def ts_forward_corr(
   - `weights='equal'` (or `None`) computes true equal-weighted cumulative forward returns,
     matching UIP theory; `weights='ewm'` applies exponentially decaying forward weights.
   """
-  if weights is None or (isinstance(weights, str) and weights.lower() == 'equal'):
-    w = np.ones(horizon, dtype=float) / horizon
-  elif isinstance(weights, str) and weights.lower() == 'ewm':
-    w = get_ewm_weights(span=horizon, backward=False)
-  else:
-    w = np.asarray(weights, dtype=float)
-    if w.ndim != 1 or len(w) != horizon:
-      raise ValueError(f"weights must be 'equal', 'ewm', None, or 1D array of length {horizon}")
-
-  w_norm = w / w.sum()
   use_rank = corr_method == 'spearman'
-
   is_both_df = isinstance(x, pd.DataFrame) and isinstance(y, pd.DataFrame)
-  x_df = _to_2d_dataframe(x, default_prefix='x')
-  y_df = _to_2d_dataframe(y, default_prefix='y')
 
-  if x_df.shape[1] == 1 and y_df.shape[1] >= 1:
-    x_single = x_df.iloc[:, 0]
-    col_names = list(y_df.columns)
-    pairs = [(col, x_single, y_df[col]) for col in col_names]
-  elif is_both_df:
-    col_names = [c for c in y_df.columns if c in x_df.columns]
-    if not col_names:
-      raise ValueError('No overlapping column names found between DataFrames x and y.')
-    pairs = [(col, x_df[col], y_df[col]) for col in col_names]
-  else:
-    if x_df.shape[1] != y_df.shape[1]:
-      raise ValueError(f'Column count mismatch: x has {x_df.shape[1]} cols, y has {y_df.shape[1]} cols.')
-    col_names = list(y_df.columns)
-    pairs = [(col_names[i], x_df.iloc[:, i], y_df.iloc[:, i]) for i in range(y_df.shape[1])]
-
-  y_fwd_dict, x_aligned_dict = {}, {}
-  for name, x_s, y_s in pairs:
-    if not x_s.index.equals(y_s.index):
-      aligned = pd.concat([x_s.rename('x'), y_s.rename('y')], axis=1)
-      x_s, y_s = aligned['x'], aligned['y']
-    x_aligned_dict[name] = x_s
-    y_fwd_dict[name] = sum(w_norm[k] * y_s.shift(-k) for k in range(horizon))
-
-  y_fwd_panel = pd.DataFrame(y_fwd_dict)
-
+  x_aligned_dict, y_fwd_panel = align_fwd_target(x, y, horizon, target, weights)
+  col_names = list(y_fwd_panel.columns)
   single_lag_mode = lag_grids is None
-  if lag_grids is None:
-    lags = [0]
-  elif isinstance(lag_grids, (int, np.integer)):
-    lags = [int(lag_grids)]
-  elif isinstance(lag_grids, tuple):
-    assert len(lag_grids) == 2
-    lags = list(range(int(lag_grids[0]), int(lag_grids[1])))
-  else:
-    lags = [int(l) for l in lag_grids]
+  lags = _get_lags(lag_grids)
 
-  out_cols = ['coef', 'se', 'tval', 'pval', 'nlags', 'T_periods', 'N_obs', 'N_eff']
   lag_results = {}
+  panel_mod = {}
   for lag in lags:
     records = {}
     x_shift_dict = {}
     for name in col_names:
       x_lag = x_aligned_dict[name].shift(lag)
       x_shift_dict[name] = x_lag
-      y_fwd = y_fwd_dict[name]
+      y_fwd = y_fwd_panel[name]
 
       valid_pair = x_lag.notna() & y_fwd.notna()
       if mask is not None:
@@ -702,18 +752,11 @@ def ts_forward_corr(
           norm_by_asset=norm_by_asset,
           rank=use_rank,
           q_clip=q_clip,
-          standardize_for_corr=True,
-          add_const=True,
-          use_t=use_t,
           mask=mask,
       )
       records[name] = s_1d.loc['X']
 
-    if records:
-      res_df = pd.concat(records, names=['Series'], axis=1).T
-    else:
-      res_df = pd.DataFrame(columns=out_cols)
-      res_df.index.name = 'Series'
+    res_df = pd.concat(records, names=['Series'], axis=1).T
 
     if is_both_df and len(col_names) > 1:
       x_shift_panel = pd.DataFrame(x_shift_dict)[col_names]
@@ -722,7 +765,7 @@ def ts_forward_corr(
       if mask is not None:
         valid_mat = valid_mat.loc[mask.reindex(valid_mat.index).fillna(False)]
       if int(valid_mat.to_numpy().sum()) >= max(min_obs, 10):
-        _, s_dk = panel_ols_driscoll_kraay(
+        pm, s_dk = panel_ols_driscoll_kraay(
             y_panel=y_panel_sub,
             x_panel=x_shift_panel,
             panel=True,
@@ -732,22 +775,140 @@ def ts_forward_corr(
             norm_by_asset=norm_by_asset,
             rank=use_rank,
             q_clip=q_clip,
-            standardize_for_corr=True,
-            add_const=True,
-            use_t=use_t,
             mask=mask,
         )
+        panel_mod[lag] = pm
         res_df.loc['ALL'] = s_dk.loc['X']
 
     lag_results[lag] = res_df
 
-  return lag_results[0] if single_lag_mode else pd.concat(lag_results, names=['Lag', 'Series'])
+  return lag_results[0] if single_lag_mode else pd.concat(lag_results, names=['Lag', 'Series']), panel_mod
 
 
-# ==============================================================================
-# 3. STITCH-FREE RATE DIFFERENCING & LIBOR-OIS / UIP / CIP DIAGNOSTICS
-# ==============================================================================
+def rolling_normalized_panel_ols(
+    X: pd.DataFrame | pd.Series,
+    Y: pd.DataFrame | pd.Series,
+    horizon: int = 1,
+    lag: int = 1,
+    win: int = 780,
+    normalize: bool = True,
+    beta_null: float = 0.0,
+    maxlags: int | None = None,
+    min_days: int | None = None,
+    pit: bool = True
+) -> pd.DataFrame:
+    """Strictly causal O(T*L) rolling panel OLS with exact Bartlett Driscoll-Kraay SEs."""
+    def _zscore(df: pd.DataFrame, span: int) -> pd.DataFrame:
+        mu = df.ewm(span=span, min_periods=span // 3).mean()
+        sigma = df.ewm(span=span, min_periods=span // 3).std()
+        return (df - mu) / sigma.where(sigma > 1e-12, np.nan)
 
+    X_al, Y_fwd = align_fwd_target(X, Y, horizon, 'mean', 'equal')
+    if normalize:
+        Y_al = _to_2d_dataframe(Y, default_prefix='y').reindex(
+            index=Y_fwd.index, columns=Y_fwd.columns
+        )
+        w = get_fwd_weights(horizon, 'equal')
+        X_use = _zscore(X_al, span=win).clip(-5.0, 5.0)
+        Y_vol = Y_al.ewm(span=win, min_periods=win // 3).std()
+        Y_use = Y_fwd / (
+            Y_vol.where(Y_vol > 1e-12, np.nan).shift(max(lag, 1)) * np.sqrt(np.sum(w ** 2))
+        )
+    else:
+        X_use, Y_use = X_al, Y_fwd
+
+    # Strictly causal: on date t, Y_lag spans [t-h+1..t] and X_lag is from t-h+1-lag
+    if pit:
+        Y_lag = Y_use.shift(horizon - 1) #Orig: T,...,T+h-1 -> T-h+1,...,T
+        X_lag = X_use.shift(lag + horizon - 1)
+    else:
+        # mimick center=True when pit is False
+        Y_lag = Y_use.shift(-win // 2)
+        X_lag = X_use.shift(lag).shift(-win // 2)
+
+    valid = np.isfinite(X_lag) & np.isfinite(Y_lag)
+    xv = X_lag.where(valid, 0.0).to_numpy(dtype=float)
+    yv = Y_lag.where(valid, 0.0).to_numpy(dtype=float)
+    vm = valid.to_numpy(dtype=float)
+    T_len = len(X_al)
+
+    # Daily panel sufficient stats: V_t = [N_t, sum_x, sum_y, sum_x2, sum_xy]
+    V = np.column_stack([
+        vm.sum(axis=1),
+        xv.sum(axis=1),
+        yv.sum(axis=1),
+        (xv ** 2).sum(axis=1),
+        (xv * yv).sum(axis=1),
+    ])
+    sy2_d = (yv ** 2).sum(axis=1)
+    active_d = (V[:, 0] > 0).astype(float)
+
+    def _roll_sum(A: np.ndarray, w_len: int) -> np.ndarray:
+        cs = np.concatenate([np.zeros((1,) + A.shape[1:]), np.cumsum(A, axis=0)], axis=0)
+        out = np.full(A.shape, np.nan, dtype=float)
+        if T_len >= w_len:
+            out[w_len - 1:] = cs[w_len:] - cs[:-w_len]
+        return out
+
+    S = _roll_sum(V, win)
+    n, sx, sy, sxx, sxy = S[:, 0], S[:, 1], S[:, 2], S[:, 3], S[:, 4]
+    syy = _roll_sum(sy2_d[:, None], win)[:, 0]
+    active_days = _roll_sum(active_d[:, None], win)[:, 0]
+
+    n_safe = np.where(n > 2, n, np.nan)
+    ss_xx = sxx - (sx ** 2) / n_safe
+    ss_yy = syy - (sy ** 2) / n_safe
+    ss_xy = sxy - (sx * sy) / n_safe
+    ss_xx_safe = np.where(ss_xx > 1e-12, ss_xx, np.nan)
+    ss_yy_safe = np.where(ss_yy > 1e-12, ss_yy, np.nan)
+
+    beta = ss_xy / ss_xx_safe
+    xbar = sx / n_safe
+    ybar = sy / n_safe
+    alpha = ybar - beta * xbar
+    corr = ss_xy / np.sqrt(ss_xx_safe * ss_yy_safe)
+
+    # Exact vectorized Bartlett Driscoll-Kraay SE for rolling slope beta_T
+    nlags = _resolve_hac_lags(win, horizon=horizon, maxlags=maxlags, kernel='bartlett')
+    C = np.column_stack([xbar * alpha, 2.0 * xbar * beta - ybar, -xbar, -beta, np.ones(T_len)])
+
+    G = np.zeros((T_len, 5, 5), dtype=float)
+    if T_len >= win:
+        P0 = V[:, :, None] * V[:, None, :]
+        cs0 = np.concatenate([np.zeros((1, 5, 5)), np.cumsum(P0, axis=0)], axis=0)
+        G[win - 1:] += cs0[win:] - cs0[:-win]
+        for l in range(1, nlags + 1):
+            w_eff = win - l
+            if w_eff <= 0:
+                break
+            wl = 1.0 - l / (nlags + 1.0)
+            Pl = V[l:, :, None] * V[:-l, None, :]
+            Pl_sym = Pl + np.swapaxes(Pl, 1, 2)
+            csl = np.concatenate([np.zeros((1, 5, 5)), np.cumsum(Pl_sym, axis=0)], axis=0)
+            G[win - 1:] += wl * (csl[w_eff : T_len - l + 1] - csl[: T_len - win + 1])
+
+    omega = np.einsum('ti,tij,tj->t', C, G, C)
+    se = np.sqrt((n_safe / (n_safe - 2.0)) * np.maximum(omega, 1e-24) / (ss_xx_safe ** 2))
+    se_corr = se * np.sqrt(ss_xx_safe / ss_yy_safe)
+
+    tval = (beta - beta_null) / se
+    df_eff = np.maximum(active_days / max(float(horizon), 1.0) - 2.0, 1.0)
+    pval = 2.0 * (1.0 - stats.t.cdf(np.abs(tval), df=df_eff))
+
+    mp = win if min_days is None else min_days
+    roll_ols = pd.DataFrame({
+        'beta': beta,
+        'alpha': alpha,
+        'corr': corr,
+        'se': se,
+        'se_corr': se_corr,
+        'tval': tval,
+        'pval': pval,
+        'R2': corr ** 2,
+        'N_obs': n,
+    }, index=X_al.index)
+    roll_ols.loc[active_days < mp] = np.nan
+    return roll_ols
 
 def dk_corr_summary(
     x_df: pd.DataFrame,
@@ -844,9 +1005,148 @@ def dk_corr_summary(
   }
 
 
+def run_dk_panel(
+    y_df: pd.DataFrame,
+    x_dict: dict[str, pd.DataFrame | pd.Series],
+    cols: list[str],
+    start: str | None = None,
+    end: str | None = None,
+    entity_fe: bool = False,
+    time_fe: bool = False,
+    maxlags: int | None = None,
+) -> dict:
+    '''Thin FE wrapper that delegates all Driscoll-Kraay estimation to stats.panel_ols_driscoll_kraay.'''
+    dfs = {'Y': y_df[cols].copy()}
+    for k, v in x_dict.items():
+        if isinstance(v, pd.Series):
+            dfs[k] = pd.DataFrame({c: v for c in cols}, index=v.index)
+        else:
+            dfs[k] = v[cols].copy()
+    if start is not None or end is not None:
+        dfs = {k: df.loc[start:end] for k, df in dfs.items()}
+
+    # Align strictly on common joint valid mask before optional FE demeaning
+    common_idx = dfs['Y'].index
+    for df in dfs.values():
+        common_idx = common_idx.intersection(df.index)
+    common_idx = common_idx.sort_values()
+    aligned = {k: df.reindex(index=common_idx, columns=cols).astype(float) for k, df in dfs.items()}
+    valid = pd.DataFrame(True, index=common_idx, columns=cols)
+    for df in aligned.values():
+        valid &= df.notna()
+    aligned = {k: df.where(valid) for k, df in aligned.items()}
+
+    if entity_fe and time_fe:
+        for _ in range(15):
+            for k in aligned:
+                aligned[k] = aligned[k].sub(aligned[k].mean(axis=0), axis=1)
+                aligned[k] = aligned[k].sub(aligned[k].mean(axis=1), axis=0)
+    elif entity_fe:
+        for k in aligned:
+            aligned[k] = aligned[k].sub(aligned[k].mean(axis=0), axis=1)
+    elif time_fe:
+        for k in aligned:
+            aligned[k] = aligned[k].sub(aligned[k].mean(axis=1), axis=0)
+
+    ols_res, sum_df = panel_ols_driscoll_kraay(
+        y_panel=aligned['Y'],
+        x_panel={k: aligned[k] for k in x_dict},
+        panel=True,
+        horizon=1,
+        maxlags=maxlags,
+        kernel='bartlett',
+        norm_by_asset=False,
+        rank=False,
+        q_clip=0.0,
+    )
+    out = {
+        'N_obs': int(sum_df['N_obs'].iloc[0]),
+        'T_periods': int(sum_df['T_periods'].iloc[0]),
+        'R2': round(float(ols_res.rsquared), 4),
+    }
+    for k in x_dict:
+        r = sum_df.loc[k]
+        out[k] = {
+            'b': round(float(r['coef']), 4),
+            'se': round(float(r['se']), 4),
+            't': round(float(r['tval']), 2),
+            'p': round(float(r['pval']), 4),
+        }
+    return out
+
+
+def run_nw_1d(y_s: pd.Series, x_s: pd.Series, maxlags: int = 4) -> dict:
+    '''1D Newey-West HAC regression reusing stats.panel_ols_driscoll_kraay(panel=False).'''
+    j = pd.concat({'y': y_s, 'x': x_s}, axis=1).dropna()
+    ols_res, sum_df = panel_ols_driscoll_kraay(
+        y_panel=j['y'],
+        x_panel={'X': j['x']},
+        panel=False,
+        horizon=1,
+        maxlags=maxlags,
+        kernel='bartlett',
+        norm_by_asset=False,
+        rank=False,
+        q_clip=0.0,
+    )
+    r = sum_df.loc['X']
+    return {
+        'b': round(float(r['coef']), 4),
+        'se': round(float(r['se']), 4),
+        't': round(float(r['tval']), 2),
+        'p': round(float(r['pval']), 4),
+        'r': round(float(j['y'].corr(j['x'])), 3),
+        'R2': round(float(ols_res.rsquared), 4),
+        'N': len(j),
+    }
+
+
+def run_multihorizon_panel(
+    dep_specs: Sequence[tuple[str, pd.DataFrame, Sequence[str], str, str]],
+    x_dict: pd.DataFrame,
+    horizons: Sequence[int] = (1, 2, 3, 4),
+    entity_fe: bool = True,
+    maxlags: int = 4,
+) -> tuple[pd.DataFrame, dict[str, list[float]]]:
+    """Run Country-FE predictive panel regressions at horizons tau = 1..H (BNP Table 3)."""
+    rows, t_store = [], {}
+    for dep_name, ydf, clist, s0, s1 in dep_specs:
+        row, t_list = {"Dependent Variable": dep_name}, []
+        for tau in horizons:
+            res = run_dk_panel(ydf.shift(-tau), x_dict, clist, s0, s1, entity_fe=entity_fe, maxlags=maxlags)
+            for x_name in x_dict:
+                row[f"{x_name} tau={tau} b"] = res[x_name]["b"]
+                row[f"{x_name} tau={tau} t"] = res[x_name]["t"]
+                t_list.append(res[x_name]["t"])
+        rows.append(row)
+        t_store[dep_name] = t_list
+    return pd.DataFrame(rows).set_index("Dependent Variable"), t_store
+
+
 # ==============================================================================
-# 4. CROSS-SECTIONAL & LEAD-LAG PLOTTING + BEAUTIFIED DIAGNOSTIC DASHBOARDS
+# 4. CROSS-SECTIONAL & LEAD-LAG PLOTTING + DIAGNOSTIC DASHBOARDS
 # ==============================================================================
+
+def compute_quintile_sort(
+    x_df: pd.DataFrame,
+    y_df: pd.DataFrame,
+    cols: Sequence[str],
+    start: str,
+    end: str,
+    q: int = 5,
+    labels: Sequence[str] | None = None,
+    scale_y: float = 1.0,
+) -> tuple[pd.Series, pd.Series]:
+    """Generic panel quantile sort returning (group_mean, group_sem)."""
+    xy = pd.concat({
+        "X": x_df.reindex(columns=cols).loc[start:end].stack(),
+        "Y": (y_df.reindex(columns=cols).loc[start:end] * scale_y).stack(),
+    }, axis=1).dropna()
+    lbls = list(labels) if labels is not None else [f"Q{i}" for i in range(1, q + 1)]
+    xy["Q"] = pd.qcut(xy["X"], q, labels=lbls)
+    grp = xy.groupby("Q", observed=False)["Y"]
+    return grp.mean(), grp.sem()
+
 
 def cross_correlation(df, ind_name='', n_year=None, min_count_pct=0.25, **kwargs):
     """Plots clustered cross-sectional correlation heatmaps over full or chunked periods."""
