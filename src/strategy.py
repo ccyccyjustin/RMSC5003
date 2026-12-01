@@ -141,6 +141,39 @@ def stitch_rate_carries(
       'normal_diff_bps': normal_diff_bps,
   }
 
+
+def norm_pt_vol(w_u, cov_u, secs, target_vol=0.1):
+    S_tensor = to_cov_tensor(cov_u, w_u.index, secs)
+    daily_target = target_vol / np.sqrt(252.0)
+    w_vals = w_u.to_numpy(dtype=float, copy=True)
+
+    for t in range(len(w_u)):
+        w_t = w_vals[t]
+        S_u = S_tensor[t]
+        cov_live = np.isfinite(np.diag(S_u))
+        w_fin = np.isfinite(w_t)
+        held = w_fin  # & (w_t != 0.0)
+
+        if not held.any() or np.any(held & ~cov_live):
+            w_vals[t] = np.nan
+            continue
+        S_sub = S_u[np.ix_(held, held)]
+        if not np.isfinite(S_sub).all():
+            w_vals[t] = np.nan
+            continue
+
+        p_var = float(w_t[held] @ S_sub @ w_t[held])
+        if p_var > 1e-16:
+            scale = daily_target / np.sqrt(p_var)
+            # Live assets without carry (e.g. EUR pre-1999) get 0.0; disabled assets stay NaN
+            w_vals[t] = np.where(cov_live, np.where(w_fin, w_t * scale, 0.0), np.nan)
+        else:
+            w_vals[t] = np.nan
+
+    w_u = pd.DataFrame(w_vals, index=w_u.index, columns=secs)
+    return w_u
+
+
 def build_baseline_carry_signal(
     sig_raw: pd.DataFrame,
     secs: list[str],
@@ -154,42 +187,118 @@ def build_baseline_carry_signal(
     w_u = map_pair_to_base(sig_pair, base_ccy=base_ccy).reindex(columns=secs)
 
     if cov_u is not None and target_vol is not None:
-        S_tensor = to_cov_tensor(cov_u, w_u.index, secs)
-        daily_target = target_vol / np.sqrt(252.0)
-        w_vals = w_u.to_numpy(dtype=float, copy=True)
-        s_vals = sig_pair.to_numpy(dtype=float, copy=True)
+        w_u = norm_pt_vol(w_u, cov_u, secs, target_vol)
+    return w_u
 
-        for t in range(len(w_u)):
-            w_t = w_vals[t]
-            S_u = S_tensor[t]
-            cov_live = np.isfinite(np.diag(S_u))
-            w_fin = np.isfinite(w_t)
-            held = w_fin #& (w_t != 0.0)
 
-            if not held.any() or np.any(held & ~cov_live):
-                w_vals[t] = np.nan
-                s_vals[t] = np.nan
+def rolling_mvo(
+    carry_df: pd.DataFrame,
+    cov_secs_df: pd.DataFrame,
+    secs_list: list[str],
+    win: int = 780,
+    mu_win = None,
+    min_cov_days: int = 1,
+    shrink_off_diag: float = 0.0,
+    ann_factor: float = 252.0,
+    tradable_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Strictly causal rolling MVO in (n-1) CCY/USD space using raw carry wrt USD and `cov_secs`.
+
+    Parameters
+    ----------
+    carry_df : DataFrame
+        Annualized CCY/USD carry forecast (raw wrt USD, not demeaned).
+    cov_secs_df : DataFrame
+        Causal covariance tensor with MultiIndex (date, sec) and columns `secs_list`.
+    secs_list : list[str]
+        Non-USD currency tickers.
+    win : int, default 780
+        Trailing window (trading days) over which `cov_secs_df` is averaged (use 1 for daily cov_secs).
+    mu_win : int | None, default None
+        Trailing window for averaging carry forecast (defaults to `win`; use 1 for today's carry).
+    min_cov_days : int, default 1
+        Minimum valid `cov_secs` days inside `win` required for a currency to be active
+        (note `cov_secs` already enforces `MIN_COV_OBS = 60`).
+    shrink_gamma : float, default 1e-4
+        Symmetric base-currency-invariant L2 shrinkage coefficient on Q = I + 11^T (0.0 = pure tangency).
+    ann_factor : float, default 252.0
+        Trading days per year to annualize daily `cov_secs`.
+    tradable_df : DataFrame | None
+        Boolean mask of currently tradable currencies on each date (handles DEM -> EUR cleanly).
+    """
+    if mu_win is None:
+        mu_win = win
+
+    dates = carry_df.index
+    n_dates, n_secs = len(dates), len(secs_list)
+
+    carry_clean = carry_df[secs_list].astype(float)
+    if tradable_df is not None:
+        trad_mask = tradable_df[secs_list].reindex(dates).fillna(False).to_numpy(dtype=bool)
+    else:
+        trad_mask = carry_clean.notna().to_numpy(dtype=bool)
+
+    if mu_win > 1:
+        mu_roll = carry_clean.rolling(mu_win, min_periods=1).mean()
+    else:
+        mu_roll = carry_clean
+    mu_mat = mu_roll.to_numpy(dtype=float)
+
+    # Align causal cov_secs to (T, N, N)
+    cov_aligned = cov_secs_df.reindex(
+        pd.MultiIndex.from_product([dates, secs_list]), columns=secs_list
+    )
+    cov_3d = cov_aligned.to_numpy(dtype=float).reshape(n_dates, n_secs, n_secs)
+
+    diag_cnt = (
+        pd.DataFrame(
+            np.isfinite(np.diagonal(cov_3d, axis1=1, axis2=2)).astype(float), index=dates
+        )
+        .rolling(win, min_periods=1)
+        .sum()
+        .to_numpy(dtype=float)
+    )
+
+    w_arr = np.full((n_dates, n_secs), np.nan, dtype=float)
+    min_req = min(min_cov_days, win)
+
+    for t in range(n_dates):
+        mu_t = mu_mat[t]
+        S_t = cov_3d[t]
+        diag_t = np.diag(S_t)
+        active = np.where(
+            trad_mask[t]
+            & np.isfinite(mu_t)
+            & np.isfinite(diag_t)
+            & (diag_t > 1e-12)
+            & (diag_cnt[t] >= min_req)
+        )[0]
+        if len(active) < 2:
+            continue
+
+        S_sub = S_t[np.ix_(active, active)]
+        if not np.all(np.isfinite(S_sub)):
+            active = active[np.all(np.isfinite(S_sub), axis=1)]
+            if len(active) < 2:
                 continue
-            S_sub = S_u[np.ix_(held, held)]
-            if not np.isfinite(S_sub).all():
-                w_vals[t] = np.nan
-                s_vals[t] = np.nan
-                continue
+            S_sub = S_t[np.ix_(active, active)]
 
-            p_var = float(w_t[held] @ S_sub @ w_t[held])
-            if p_var > 1e-16:
-                scale = daily_target / np.sqrt(p_var)
-                # Live assets without carry (e.g. EUR pre-1999) get 0.0; disabled assets stay NaN
-                w_vals[t] = np.where(cov_live, np.where(w_fin, w_t * scale, 0.0), np.nan)
-                s_vals[t] = s_vals[t] * scale
-            else:
-                w_vals[t] = np.nan
-                s_vals[t] = np.nan
+        # Annualize & project to PSD (safe across unequal pair histories during DEM -> EUR transition)
+        S_ann = 0.5 * (S_sub + S_sub.T) * ann_factor
+        evals, evecs = np.linalg.eigh(S_ann)
+        floor_var = max(float(np.median(np.diag(S_ann))) * 1e-4, 1e-6)
+        S_psd = (evecs * np.maximum(evals, floor_var)) @ evecs.T
 
-        w_u = pd.DataFrame(w_vals, index=w_u.index, columns=secs)
-        sig_pair = pd.DataFrame(s_vals, index=sig_pair.index, columns=sig_pair.columns)
+        # Symmetric base-currency-invariant L2 shrinkage Q = I_m + 11^T
+        m = len(active)
+        S_diag = np.diag(np.diag(S_psd))
+        S_reg = (1.0 - shrink_off_diag) * S_psd + shrink_off_diag * S_diag
 
-    return sig_pair, w_u
+        wu = np.linalg.solve(S_reg, mu_t[active])
+        if np.all(np.isfinite(wu)) and np.linalg.norm(wu) > 1e-12:
+            w_arr[t, active] = wu
+
+    return pd.DataFrame(w_arr, index=dates, columns=secs_list)
 
 
 def build_signals(
