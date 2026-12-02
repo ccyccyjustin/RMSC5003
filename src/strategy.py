@@ -289,10 +289,25 @@ def rolling_mvo(
         floor_var = max(float(np.median(np.diag(S_ann))) * 1e-4, 1e-6)
         S_psd = (evecs * np.maximum(evals, floor_var)) @ evecs.T
 
-        # Symmetric base-currency-invariant L2 shrinkage Q = I_m + 11^T
+        # Base-currency-invariant "uncorrelated currencies" target in CCY/USD space:
+        # S_indep = diag(v_1..v_m) + v_USD * 11^T
         m = len(active)
-        S_diag = np.diag(np.diag(S_psd))
-        S_reg = (1.0 - shrink_off_diag) * S_psd + shrink_off_diag * S_diag
+        n = m + 1
+        d = np.diag(S_psd)
+
+        # Full n x n pairwise variance matrix P (index 0 = USD, 1..m = active non-USD)
+        P = np.zeros((n, n))
+        P[0, 1:] = d
+        P[1:, 0] = d
+        P[1:, 1:] = d[:, None] + d[None, :] - 2.0 * S_psd
+        np.fill_diagonal(P, 0.0)
+
+        # Solve P_ij = v_i + v_j (i != j) in closed form (strictly numeraire-invariant)
+        v = (P.sum(axis=1) - P.sum() / (2.0 * (n - 1))) / (n - 2)
+        v = np.maximum(v, max(float(np.median(v)) * 0.1, 1e-6))
+
+        S_target = np.diag(v[1:]) + v[0] * np.ones((m, m))
+        S_reg = (1.0 - shrink_off_diag) * S_psd + shrink_off_diag * S_target
 
         wu = np.linalg.solve(S_reg, mu_t[active])
         if np.all(np.isfinite(wu)) and np.linalg.norm(wu) > 1e-12:
