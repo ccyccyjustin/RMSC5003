@@ -1,0 +1,629 @@
+% ==============================================================================
+%  Stress-signal risk overlays (S1 risk reversal, S2 VIX) on the benchmark carry strategy
+%  Build:  python make_figures.py          (figures/, tables/, numbers.tex)
+%          pdflatex overlay_signals.tex     (run twice, for page totals and TikZ overlays)
+% ==============================================================================
+\documentclass[11pt,aspectratio=169]{beamer}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,array,tabularx}
+\usepackage{graphicx}
+\usepackage{tikz,pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[most]{tcolorbox}
+\usepackage{appendixnumberbeamer}
+
+\usefonttheme[onlymath]{serif}
+
+% ------------------------------------------------------------------------------
+%  Colours (kept in sync with make_figures.py)
+% ------------------------------------------------------------------------------
+\definecolor{ink}{HTML}{1C2B3A}       % title bar, headings
+\definecolor{inkmid}{HTML}{3D5266}
+\definecolor{mist}{HTML}{EEF2F6}      % box bodies
+\definecolor{haze}{HTML}{D8E1EA}
+\definecolor{amber}{HTML}{C8702A}     % accent = S2
+\definecolor{sOne}{HTML}{2F6690}
+\definecolor{sTwo}{HTML}{C8702A}
+\definecolor{sOneTwo}{HTML}{4F8A5B}
+\definecolor{okgreen}{HTML}{2E7D4F}
+\definecolor{nored}{HTML}{B03A2E}
+
+% ------------------------------------------------------------------------------
+%  Theme
+% ------------------------------------------------------------------------------
+\setbeamertemplate{navigation symbols}{}
+\setbeamersize{text margin left=1.1em, text margin right=1.1em}
+\setbeamercolor{normal text}{fg=ink!95}
+\setbeamercolor{structure}{fg=ink}
+\setbeamercolor{alerted text}{fg=amber}
+\setbeamercolor{itemize item}{fg=amber}
+\setbeamercolor{itemize subitem}{fg=inkmid}
+\setbeamercolor{enumerate item}{fg=ink}
+\setbeamertemplate{itemize item}{\raisebox{0.18ex}{\scalebox{0.7}{$\blacksquare$}}}
+\setbeamertemplate{itemize subitem}{\textendash}
+\setbeamertemplate{enumerate item}{\insertenumlabel.}
+\setlength{\leftmargini}{1.2em}
+
+% frame title: dark bar, thin amber rule, current section on the right
+\makeatletter
+\setbeamertemplate{frametitle}{%
+  \nointerlineskip
+  \begin{beamercolorbox}[wd=\paperwidth,ht=2.3em,dp=0.85em,leftskip=1.1em,rightskip=1.1em]{frametitle}%
+    \usebeamerfont{frametitle}\strut\insertframetitle\hfill
+    {\usebeamerfont{framesubtitle}\color{white!60!ink}\insertsectionhead}%
+  \end{beamercolorbox}\par
+  \nointerlineskip
+  {\color{amber}\rule{\paperwidth}{1.3pt}}\par
+  \vspace{0.35em}%
+}
+\makeatother
+\setbeamercolor{frametitle}{fg=white,bg=ink}
+\setbeamerfont{frametitle}{size=\large,series=\bfseries}
+\setbeamerfont{framesubtitle}{size=\scriptsize,shape=\scshape}
+
+% footline: author slot (fill in later) | section | page
+\newcommand{\footerleft}{}   % e.g. \renewcommand{\footerleft}{Name \,\textperiodcentered\, ID}
+\setbeamertemplate{footline}{%
+  \leavevmode%
+  \hbox{%
+  \begin{beamercolorbox}[wd=.34\paperwidth,ht=2.4ex,dp=1ex,leftskip=1em]{footleft}%
+    \usebeamerfont{footline}\footerleft
+  \end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.46\paperwidth,ht=2.4ex,dp=1ex,center]{footmid}%
+    \usebeamerfont{footline}\insertsectionhead
+  \end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.20\paperwidth,ht=2.4ex,dp=1ex,right,rightskip=1em]{footright}%
+    \usebeamerfont{footline}\insertframenumber\,/\,\inserttotalframenumber
+  \end{beamercolorbox}}%
+}
+\setbeamercolor{footleft}{fg=white,bg=ink}
+\setbeamercolor{footmid}{fg=ink,bg=haze}
+\setbeamercolor{footright}{fg=ink,bg=mist}
+\setbeamerfont{footline}{size=\tiny}
+
+% section divider slides
+\AtBeginSection[]{%
+  \begingroup
+  \setbeamertemplate{footline}{}
+  \begin{frame}[plain,noframenumbering]
+    \begin{tikzpicture}[remember picture,overlay]
+      \fill[ink] (current page.south west) rectangle (current page.north east);
+      \fill[amber] ([yshift=-0.9cm]current page.west) rectangle ([yshift=-0.95cm]current page.east);
+      \node[anchor=south west, text=white!60!ink, font=\small\scshape]
+        at ([xshift=1.4cm,yshift=1.3cm]current page.west) {Part \thesection};
+      \node[anchor=south west, text=white, font=\Huge\bfseries]
+        at ([xshift=1.4cm,yshift=-0.55cm]current page.west) {\insertsectionhead};
+    \end{tikzpicture}
+  \end{frame}
+  \endgroup
+}
+
+% title page
+\setbeamertemplate{title page}{%
+  \begin{tikzpicture}[remember picture,overlay]
+    \fill[ink] (current page.north west) rectangle ([yshift=-0.58\paperheight]current page.north east);
+    \fill[amber] ([yshift=-0.58\paperheight]current page.north west) rectangle
+                 ([yshift=-0.58\paperheight-2pt]current page.north east);
+    \node[anchor=south west, text width=0.86\paperwidth, align=left]
+      at ([xshift=1.4cm,yshift=-0.52\paperheight]current page.north west)
+      {{\color{white}\LARGE\bfseries\inserttitle\par}\vspace{0.7em}
+       {\color{white!72!ink}\normalsize\insertsubtitle\par}};
+    \node[anchor=north west, text width=0.86\paperwidth, align=left]
+      at ([xshift=1.4cm,yshift=-0.64\paperheight]current page.north west)
+      {{\color{ink}\normalsize\insertauthor\par}\vspace{0.3em}
+       {\color{inkmid}\small\insertinstitute\par}\vspace{0.3em}
+       {\color{inkmid}\small\insertdate\par}};
+  \end{tikzpicture}
+}
+
+% ------------------------------------------------------------------------------
+%  Boxes: titled line, then body
+% ------------------------------------------------------------------------------
+\tcbset{
+  deck/.style={enhanced, sharp corners, boxrule=0pt, frame hidden, colback=mist,
+    left=6pt, right=6pt, top=3pt, bottom=4pt, before skip=3pt, after skip=3pt,
+    borderline west={2.2pt}{0pt}{ink}},
+}
+\newcommand{\boxhead}[1]{{\bfseries\small\color{ink}#1}\par\smallskip}
+\newtcolorbox{panel}[1]{deck, before upper={\boxhead{#1}}}
+\newtcolorbox{defbox}[1][]{deck, before upper={\boxhead{Definition\ifx&#1&\else\ (#1)\fi}}}
+\newtcolorbox{propbox}[1][]{deck, before upper={\boxhead{Proposition\ifx&#1&\else\ (#1)\fi}}}
+\newtcolorbox{resultbox}[1][]{deck, colback=amber!9, borderline west={2.2pt}{0pt}{amber},
+  before upper={\boxhead{Result\ifx&#1&\else\ (#1)\fi}}}
+
+% ------------------------------------------------------------------------------
+%  Numbers from make_figures.py, table helpers
+% ------------------------------------------------------------------------------
+\makeatletter
+\input{numbers.tex}
+\newcommand{\res}[1]{\@ifundefined{res@#1}{\textbf{\color{red}??#1??}}{\csname res@#1\endcsname}}
+\newcommand{\resraw}[1]{\csname res@#1\endcsname}     % for pgfplots expressions
+\newcommand{\tabin}[1]{\@@input #1 }                  % expandable input, safe before \bottomrule
+\makeatother
+\newcommand{\pass}{{\color{okgreen}\checkmark}}
+\newcommand{\fail}{{\color{nored}$\times$}}
+\newcommand{\Szero}{S$_0$}
+\newcommand{\Vol}{\operatorname{Vol}}
+\newcommand{\ES}{\operatorname{ES}_{99}}
+\newcommand{\clip}{\operatorname{clip}}
+\newcolumntype{R}{>{\raggedleft\arraybackslash}X}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+
+% ------------------------------------------------------------------------------
+\title{Stress Signals as a Risk Overlay on FX Carry}
+\subtitle{Risk-reversal (S1) and VIX (S2) signals on the benchmark carry strategy:
+  lower volatility, lower ES$_{99}$, a smoother path}
+\author{}
+\institute{}
+\date{}
+
+\begin{document}
+
+% ==============================================================================
+\begin{frame}[plain,noframenumbering]
+  \titlepage
+\end{frame}
+
+\begin{frame}{Outline}
+  \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \begin{enumerate}
+        \setlength{\itemsep}{0.5em}
+        \item \textbf{Setup}: baseline, two stress signals, overlay rule
+        \item \textbf{Method}: the benchmark to beat is ``hold less''; optimisation and tests
+        \item \textbf{Results}: out-of-sample risk, tests, crises, robustness
+        \item \textbf{Conclusions} and caveats
+      \end{enumerate}
+    \end{column}
+    \begin{column}{0.46\textwidth}
+      \begin{panel}{Question}
+        Can stress signals cut exposure \emph{at the right time}, so that volatility and ES$_{99}$ fall by
+        \emph{more} than the lower average exposure explains?
+      \end{panel}
+      \begin{resultbox}[in one line]
+        Yes for \textcolor{sTwo}{\textbf{S2 (VIX)}}: it passes every test at 5\%. S1 (RR) on its own does not.
+      \end{resultbox}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ==============================================================================
+\section{Setup}
+
+\begin{frame}{The baseline \Szero: demeaned FX carry}
+  \begin{defbox}[Baseline]
+    For the 9 G10 currencies vs.\ USD with 1M implied carry $c_{i,t}$:
+    \[
+      \tilde w_{i,t} = c_{i,t} - \tfrac{1}{N_t}\textstyle\sum_{j} c_{j,t}, \qquad
+      w_t = \tilde w_t \cdot \dfrac{10\%}{\sqrt{252\, \tilde w_t^{\top} \widehat\Sigma_t \tilde w_t}},
+    \]
+    $\widehat\Sigma_t$: 120-day EWMA covariance; P\&L net of 1\,bp per unit of turnover.
+  \end{defbox}
+  \begin{panel}{Risk of \Szero, Oct 2004 -- 2026}
+    \small
+    \begin{tabularx}{\linewidth}{@{}RRRRRR@{}}
+      Annual vol & Daily ES$_{99}$ & Max DD & Worst month & GFC 2008 & COVID 2020 \\
+      \textbf{\res{S0-vol-full}\%} & \textbf{\res{S0-es-full}\%} & \textbf{\res{S0-dd-full}\%} &
+      \textbf{\res{S0-wm-full}\%} & \textbf{\res{S0-gfc}\%} & \textbf{\res{S0-covid}\%}
+    \end{tabularx}
+  \end{panel}
+  {\small\textbf{Why an overlay?} The 10\% target uses a slow covariance, but carry losses arrive in bursts;
+  stress indicators may react \emph{before} $\widehat\Sigma_t$ does.\par}
+\end{frame}
+
+\begin{frame}{Two stress signals}
+  \begin{columns}[T]
+    \begin{column}{0.53\textwidth}
+      \begin{panel}{\textcolor{sOne}{S1: risk-reversal crash price}}
+        \small
+        $\mathrm{CP}_{i,t}$: 25$\Delta$ risk reversal (price of crash insurance), signed by our position:
+        $e_{i,t}>0$ means insurance against \emph{our} side is expensive.
+        \begin{gather*}
+          e_{i,t} = \operatorname{sign}(w_{i,t})\, z\big(\mathrm{CP}_{i,t}\big)\\
+          s^{\mathrm{RR}}_t = z\Big(\textstyle\sum_i |w_{i,t}|\,e_{i,t} \big/ \sum_i |w_{i,t}|\Big)
+        \end{gather*}
+        Candidates: level, 5-day change, and their average.
+      \end{panel}
+      {\footnotesize $z(\cdot)$: rolling 252-day z-score. Every score is causal and in rolling SD units.\par}
+    \end{column}
+    \begin{column}{0.43\textwidth}
+      \begin{panel}{\textcolor{sTwo}{S2: VIX}}
+        \small
+        Global risk appetite, independent of our book:
+        \begin{gather*}
+          s^{\mathrm{lvl}}_t = z\big(\log \mathrm{VIX}_t\big)\\
+          s^{\mathrm{spk}}_t = z\big(\log \mathrm{VIX}_t - \log \mathrm{VIX}_{t-5}\big)
+        \end{gather*}
+        Candidates: level, spike, and their average.
+      \end{panel}
+      \begin{panel}{S1S2: combined}
+        \small Averages of S1 and S2 scores, or their maximum.
+      \end{panel}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{From signal to position: the overlay rule}
+  \begin{columns}[c]
+    \begin{column}{0.52\textwidth}
+      \begin{defbox}[Linear de-leveraging]
+        \vspace{-6pt}
+        \begin{align*}
+          m_t &= \clip\big(1-\kappa\,(s_t - z_0)^{+},\ \underline m,\ 1\big)\\
+          w^{\mathrm{ov}}_{t+1} &= m_t\, w_{t+1}
+        \end{align*}
+        Threshold $z_0$, slope $\kappa$, floor $\underline m$, and an optional recovery half-life $h$
+        (cut at once, re-lever gradually).
+      \end{defbox}
+      \begin{itemize}\small
+        \item Signal at close $t$, applied from $t+1$; only scales down ($m_t\le1$).
+        \item Rebalancing costs 1\,bp per unit of turnover.
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.44\textwidth}
+      \centering
+      \begin{tikzpicture}
+        \begin{axis}[width=\linewidth, height=0.78\linewidth, xmin=-2, xmax=6, ymin=0, ymax=1.08,
+            xlabel={score $s_t$ (SD units)}, ylabel={multiplier $m_t$}, tick label style={font=\scriptsize},
+            label style={font=\footnotesize}, grid=major, grid style={draw=haze},
+            legend style={font=\scriptsize, draw=none, fill=none, at={(0.02,0.03)}, anchor=south west},
+            axis line style={draw=inkmid}]
+          \addplot[sOne, very thick, domain=-2:6, samples=161]
+            {max(\resraw{S1-floor}, min(1, 1-\resraw{S1-slope}*max(0, x-(\resraw{S1-z0}))))};
+          \addplot[sTwo, very thick, domain=-2:6, samples=161]
+            {max(\resraw{S2-floor}, min(1, 1-\resraw{S2-slope}*max(0, x-(\resraw{S2-z0}))))};
+          \legend{selected S1 rule, selected S2 rule}
+        \end{axis}
+      \end{tikzpicture}\\[-2pt]
+      {\scriptsize S1 cuts late and hard; S2 is a gentle, continuous scaler.}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ==============================================================================
+\section{Method}
+
+\begin{frame}{The trivial answer: hold less}
+  \begin{propbox}[Positive homogeneity]
+    For a constant multiplier $c\in(0,1]$:\quad
+    $\Vol(c\,r) = c\,\Vol(r)$ \ and \ $\ES(c\,r) = c\,\ES(r)$.
+  \end{propbox}
+  Any volatility or ES$_{99}$ target is met by simply holding less: a constant $0.8\times$ cuts both by
+  exactly 20\%. Minimising risk alone is therefore not a meaningful problem.
+  \begin{defbox}[Same-leverage static benchmark]
+    For an overlay with mean multiplier $\bar m$, the static benchmark holds $\bar m\, w_t$ every day.
+    The overlay adds value only if
+    \[
+      \frac{\Vol(\text{overlay})}{\Vol(\text{static})} < 1
+      \quad\text{and}\quad
+      \frac{\ES(\text{overlay})}{\ES(\text{static})} < 1,
+    \]
+    i.e.\ if \emph{when} it cuts matters, not only \emph{how much}.
+  \end{defbox}
+\end{frame}
+
+\begin{frame}{Optimisation protocol}
+  \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \begin{defbox}[Objective]
+        \[
+          \min\ R = \tfrac12\,\frac{\Vol}{\Vol_0} + \tfrac12\,\frac{\ES}{\operatorname{ES}_{99,0}}
+          \quad \text{s.t.}\quad \bar m \ge 0.8
+        \]
+        Return and Sharpe are \emph{not} in the objective. The exposure budget $\bar m\ge0.8$ is the
+        ``risk dial''.
+      \end{defbox}
+      \small
+      Grid per score: $z_0\in\{-1,\dots,2\}$, $\kappa\in\{0.1,\dots,1.5\}$,
+      $\underline m\in\{0,0.25,0.5\}$, $h\in\{0,5,10,20\}$: 588 rules.
+    \end{column}
+    \begin{column}{0.46\textwidth}
+      \begin{panel}{Guarding against over-fitting}
+        \small
+        \begin{itemize}
+          \item Fit on 2004-10 -- 2014; test on 2015 -- 2026.
+          \item The budget must hold in \emph{both} halves (2004--09, 2010--14); score = the
+                \emph{worse} half.
+          \item Score each rule by the mean of its $\pm1$-step grid neighbours: a plateau, not a lucky cell.
+          \item Walk-forward: refit every January on past data only.
+        \end{itemize}
+      \end{panel}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Test battery}
+  \small
+  \begin{tabularx}{\textwidth}{@{}lLL@{}}
+    \toprule
+    & Test & Question \\
+    \midrule
+    T1 & OOS 2015--26, bootstrap vs.\ \Szero & Are Vol and ES$_{99}$ lower than the baseline? \\
+    T2 & Four sub-periods & Is the reduction there in every period? \\
+    T3 & OOS, bootstrap vs.\ same-leverage static & \textbf{Is it more than holding less?} \\
+    T4 & Timing permutation & Do the \emph{dates} of the cuts matter? \\
+    T5 & Walk-forward 2010--26 (T1, T3, T4) & Does the procedure work without look-ahead? \\
+    T6 & 3\,bp costs, 2-day lag, MVO baseline & Is it fragile? \\
+    \bottomrule
+  \end{tabularx}
+  \vspace{4pt}
+  \begin{panel}{Inference}
+    \footnotesize
+    Circular block bootstrap of the Vol and ES$_{99}$ ratios (21-day blocks, 2{,}000 draws), one-sided
+    $p=\Pr(\text{ratio}\ge1)$. Permutation: shift the multiplier circularly by $\ge1$ year (500 draws), which
+    keeps its distribution but breaks its timing. Pass: $p<5\%$.
+  \end{panel}
+\end{frame}
+
+% ==============================================================================
+\section{Results}
+
+\begin{frame}{The risk dial: in-sample choices carry over out-of-sample}
+  \centering
+  \includegraphics[width=0.94\textwidth]{figures/risk_dial.pdf}\\[-2pt]
+  \begin{itemize}\small
+    \item One point per exposure budget $\bar m\ge0.95,\dots,0.6$; dashed = hold less; circle = S2 at 0.8.
+    \item OOS leverage and risk ratios land close to their IS values: volatility is persistent, so a risk
+          objective transfers out-of-sample, unlike a return objective.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Selected rules at $\bar m \ge 0.8$}
+  \small
+  \begin{tabularx}{\textwidth}{@{}llrrrrR@{}}
+    \toprule
+    Group & Score & $z_0$ & $\kappa$ & $\underline m$ & $h$ (days) & Mean $m$, OOS \\
+    \midrule
+    \tabin{tables/rules.tex}
+    \bottomrule
+  \end{tabularx}
+  \vspace{6pt}
+  \begin{panel}{Reading the S2 rule}
+    $m_t = \clip\big(1-0.1\,(s^{\mathrm{spk}}_t + 1)^{+},\,0,\,1\big)$, recovering with a 5-day half-life:
+    a gentle, continuous scaler at about $\res{S2-lev}\times$ on average that cuts further the faster
+    VIX rises. S1 instead waits for $z>0.5$ and then cuts steeply to its 0.5 floor.
+  \end{panel}
+\end{frame}
+
+\begin{frame}{Out-of-sample risk, 2015 -- 2026}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{@{}lRRRRRRR@{}}
+    \toprule
+    & Mean $m$ & Vol (\%) & ES$_{99}$ (\%) & MaxDD (\%) & Worst month (\%) & 63D-vol range & Vol of vol \\
+    \midrule
+    \tabin{tables/oos_risk.tex}
+    \bottomrule
+  \end{tabularx}\\[1pt]
+  {\scriptsize Static: \Szero{} held at S2's mean leverage. 63D-vol range: 5--95\% range of rolling 63-day
+  volatility (pp).}
+  \begin{resultbox}[S2]
+    \small
+    Volatility $-\res{S2-volcut-oos}\%$, ES$_{99}$ $-\res{S2-escut-oos}\%$, max drawdown
+    \res{S0-dd-oos}\% $\to$ \res{S2-dd-oos}\%, worst month \res{S0-wm-oos}\% $\to$ \res{S2-wm-oos}\%.
+    The static portfolio with the \emph{same} exposure reaches only \res{Static-es-oos}\% ES$_{99}$ and a
+    \res{Static-dd-oos}\% drawdown.
+  \end{resultbox}
+\end{frame}
+
+\begin{frame}{A smoother path}
+  \centering
+  \includegraphics[width=0.88\textwidth]{figures/paths.pdf}\\[-2pt]
+  {\small S2 trims the volatility spikes (2008, 2020, 2025) that the static portfolio only scales down.}
+\end{frame}
+
+\begin{frame}{Is it more than holding less?}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{@{}lRRRRRRRR@{}}
+    \toprule
+    & \multicolumn{4}{c}{Fixed split: OOS 2015--26} & \multicolumn{4}{c}{Walk-forward 2010--26} \\
+    \cmidrule(lr){2-5}\cmidrule(l){6-9}
+    & Vol / static & $p$ & ES / static & $p$ & Vol / static & $p$ & ES / static & $p$ \\
+    \midrule
+    \tabin{tables/tests_static.tex}
+    \bottomrule
+  \end{tabularx}
+  \vspace{6pt}
+  \begin{itemize}\small
+    \item \textcolor{sTwo}{\textbf{S2}}: \res{S2-vs-gain}\% less volatility and \res{S2-es-gain}\% less
+          ES$_{99}$ than the same exposure held constantly; significant on both, in both designs.
+    \item \textcolor{sOne}{\textbf{S1}}: its risk cut is not distinguishable from holding less
+          ($p=\res{S1-vsp}$ and $\res{S1-esp}$).
+    \item \textcolor{sOneTwo}{\textbf{S1S2}}: significant on volatility; on ES$_{99}$ only in the walk-forward.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Scorecard}
+  \centering
+  \small
+  \setlength{\tabcolsep}{7pt}
+  \begin{tabular}{@{}lccccccc@{}}
+    \toprule
+    & T1 & T2 & \multicolumn{2}{c}{T3: below static} & T4 & T5 & T6 \\
+    \cmidrule(lr){4-5}
+    & below \Szero & sub-periods & Vol & ES$_{99}$ & timing & walk-fwd & robust \\
+    \midrule
+    \tabin{tables/verdict.tex}
+    \bottomrule
+  \end{tabular}
+  \vspace{10pt}
+  \begin{resultbox}
+    \textcolor{sTwo}{\textbf{S2 (VIX)}} is the only group that passes every test at 5\%.
+    Adding the RR signal (S1S2) does not improve on VIX alone, and RR on its own is not distinguishable
+    from holding less.
+  \end{resultbox}
+\end{frame}
+
+\begin{frame}{Signals in action}
+  \centering
+  \includegraphics[width=0.86\textwidth]{figures/episodes.pdf}\\[-3pt]
+  \begin{itemize}\small
+    \item \textbf{COVID 2020}: both signals cut early. Loss \res{S0-covid}\% (\Szero), \res{S1-covid}\% (S1),
+          \res{S2-covid}\% (S2).
+    \item \textbf{JPY unwind 2024}: RR repriced before VIX moved. Loss \res{S1-jpy}\% (S1) vs.\
+          \res{S2-jpy}\% (S2): RR information is real but episodic.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Crisis episodes}
+  \small
+  \begin{tabularx}{\textwidth}{@{}p{0.3\textwidth}RRRRR@{}}
+    \toprule
+    Loss in episode (\%) & \Szero & Static & S1 & S2 & S1S2 \\
+    \midrule
+    \tabin{tables/crisis.tex}
+    \bottomrule
+  \end{tabularx}\\[1pt]
+  {\scriptsize Static: \Szero{} at S2's full-sample mean leverage. Bold: smallest loss among the overlays.}
+  \begin{panel}{Pattern}
+    \small
+    In every episode at least one signal beats the static portfolio, but which one varies. In the 2024 JPY
+    unwind VIX reacted late: S2 lost \emph{more} than static (\res{S2-jpy}\% vs.\ \res{Static-jpy}\%), RR
+    caught it (\res{S1-jpy}\%).
+  \end{panel}
+\end{frame}
+
+\begin{frame}{Robustness: same rules, no re-tuning}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{@{}llRRRRRR@{}}
+    \toprule
+    & & Vol / \Szero & ES / \Szero & Vol / static & $p$ & ES / static & $p$ \\
+    \midrule
+    \tabin{tables/robust.tex}
+    \bottomrule
+  \end{tabularx}
+  \vspace{6pt}
+  \begin{itemize}\small
+    \item S2 is insensitive to costs and to slower execution, and carries over unchanged to the MVO 780D
+          baseline (signals recomputed on that book). S1S2 loses significance with a 2-day lag and on MVO.
+    \item Dial: S2 at $\bar m\ge0.9$ also passes T1--T4 with a smaller cut. At $0.7$ the extra cut is
+          mechanical and T3 fails: 0.8 is the deepest setting where timing still clearly adds.
+  \end{itemize}
+\end{frame}
+
+% ==============================================================================
+\section{Conclusions}
+
+\begin{frame}{Caveats}
+  \begin{itemize}
+    \setlength{\itemsep}{0.4em}
+    \item \textbf{Most of the risk cut is lower exposure.} Of S2's \res{S2-volcut-oos}\% volatility cut,
+          about 17 points come from holding $\res{S2-lev}\times$ on average; timing adds
+          \res{S2-vs-gain}\% (Vol) and \res{S2-es-gain}\% (ES$_{99}$).
+    \item \textbf{Return is lower by design.} The objective ignores return, which falls roughly in
+          proportion to exposure.
+    \item \textbf{Tail estimates are noisy.} ES$_{99}$ over 2015--26 rests on about 30 days, hence the block
+          bootstrap and the walk-forward.
+    \item \textbf{Choice of headline.} The test battery was fixed before testing; choosing S2 over the
+          combinations was done after seeing which group passed everything.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Conclusions}
+  \begin{enumerate}
+    \setlength{\itemsep}{0.3em}
+    \item A risk-only objective works out-of-sample because volatility is persistent: the in-sample choice
+          carries over to 2015--2026 and to a walk-forward without look-ahead.
+    \item The right yardstick is the \emph{same-leverage static} portfolio: any de-leverage beats the baseline.
+    \item \textcolor{sTwo}{\textbf{S2 (VIX)}} cuts OOS volatility by \res{S2-volcut-oos}\% and ES$_{99}$ by
+          \res{S2-escut-oos}\%, beats the static portfolio on both, and passes all six tests.
+    \item \textcolor{sOne}{\textbf{S1 (RR)}} helps in FX-specific crashes (JPY 2024), but on its own is not
+          distinguishable from holding less, and adding it to VIX does not beat VIX alone.
+  \end{enumerate}
+  \begin{resultbox}[Recommendation]
+    Apply the S2 VIX-spike overlay at the 0.8 exposure budget on top of the benchmark carry strategy.
+  \end{resultbox}
+\end{frame}
+
+% ==============================================================================
+\appendix
+\section{Appendix}
+
+\begin{frame}{A1. Scores and multipliers over time}
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/signals.pdf}\\
+  {\small 21-day means of the selected S1 and S2 scores (top) and of the applied multipliers (bottom).}
+\end{frame}
+
+\begin{frame}{A2. Sub-period stability}
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabularx}{\textwidth}{@{}lRRRRRRRRRRRR@{}}
+    \toprule
+    & \multicolumn{3}{c}{2004--09} & \multicolumn{3}{c}{2010--14} & \multicolumn{3}{c}{2015--20} & \multicolumn{3}{c}{2021--26} \\
+    \cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}\cmidrule(l){11-13}
+    & Vol & ES & ES/st & Vol & ES & ES/st & Vol & ES & ES/st & Vol & ES & ES/st \\
+    \midrule
+    \tabin{tables/subperiods.tex}
+    \bottomrule
+  \end{tabularx}
+  \vspace{8pt}
+  {\small Vol, ES: ratios to \Szero. ES/st: ES$_{99}$ ratio to the same-leverage static portfolio.
+  All three overlays are below \Szero{} in every sub-period; S2 is also below the static portfolio in
+  every sub-period.}
+\end{frame}
+
+\begin{frame}{A3. Walk-forward choices for S2}
+  \centering
+  \small
+  \begin{tabular}{@{}llrrrr@{}}
+    \toprule
+    Years & Score & $z_0$ & $\kappa$ & $\underline m$ & $h$ \\
+    \midrule
+    \tabin{tables/wf_s2.tex}
+    \bottomrule
+  \end{tabular}
+  \vspace{6pt}
+
+  {\small Re-selected each January using data up to the previous December only. Every year picks a VIX rule
+  with a gentle slope ($\kappa\le0.2$): the procedure is stable, not just the final rule.}
+\end{frame}
+
+\begin{frame}{A4. Adding the strategy's own volatility}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{@{}llrrrrR@{}}
+    \toprule
+    Group & Score & $z_0$ & $\kappa$ & $\underline m$ & $h$ & Mean $m$, OOS \\
+    \midrule
+    \tabin{tables/rules_extra.tex}
+    \bottomrule
+  \end{tabularx}
+  \vspace{4pt}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{@{}lRRRRRRRR@{}}
+    \toprule
+    & \multicolumn{4}{c}{Fixed split} & \multicolumn{4}{c}{Walk-forward} \\
+    \cmidrule(lr){2-5}\cmidrule(l){6-9}
+    & Vol / static & $p$ & ES / static & $p$ & Vol / static & $p$ & ES / static & $p$ \\
+    \midrule
+    \tabin{tables/tests_static_extra.tex}
+    \bottomrule
+  \end{tabularx}
+  \vspace{6pt}
+  {\small S1S2+Vol gives the smoothest curve, but its ES$_{99}$ gain is significant only at about 10\%.
+  Own volatility alone (placebo) is not distinguishable from holding less: RR and VIX carry the timing.}
+\end{frame}
+
+\begin{frame}{A5. Test definitions}
+  \small
+  \begin{defbox}[Block bootstrap]
+    Resample the joint daily returns $(r^{a}_t, r^{b}_t)$ in circular 21-day blocks, $B=2{,}000$ times;
+    $\rho^{(b)} = \Vol(r^{a,(b)})/\Vol(r^{b,(b)})$ (same for ES$_{99}$);
+    one-sided $p = \frac1B\sum_b \mathbb 1\{\rho^{(b)}\ge 1\}$.
+  \end{defbox}
+  \begin{defbox}[Timing permutation]
+    Replace $m_t$ by $m_{(t+k)\bmod T}$ for a random shift $252\le k\le T-252$ (500 draws). This keeps the
+    multiplier's distribution and persistence but breaks its alignment with markets. $p$ = share of shifted
+    copies with Vol (ES$_{99}$) at most the actual one.
+  \end{defbox}
+  \begin{defbox}[ES$_{99}$]
+    Mean daily loss on the worst 1\% of days: $\ES(r) = -\,\mathbb E\big[\,r \mid r\le q_{0.01}(r)\big]$.
+  \end{defbox}
+\end{frame}
+
+\end{document}
