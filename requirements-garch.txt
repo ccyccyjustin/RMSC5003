@@ -1,0 +1,3 @@
+arch>=8,<9
+nbclient>=0.10
+nbformat>=5.10
