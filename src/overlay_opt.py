@@ -4,15 +4,17 @@ Baseline (BenchmarkStrategy.ipynb, '0. Baseline Demeaned Carry'): raw 1M implied
 demeaned, scaled to 10% ex-ante vol with the 120D EWMA covariance. The overlay is a scalar leverage multiplier
 on top of it (see overlay.py): w_ov_t = m_{t-lag} * w_t.
 
-Objective (fixed before any result was looked at), measured on daily returns net of 1bp per unit turnover:
+Risk-only objective, measured on daily returns net of 1bp per unit turnover (return and Sharpe are ignored):
 
-    min  R = 1/2 * Vol / Vol_0 + 1/2 * ES99 / ES99_0
-    s.t. Sharpe >= Sharpe_0                     (protection must not cost risk-adjusted return)
-         AnnRet >= kappa * AnnRet_0, kappa=0.85 (rules out "just hold less": constant 0.85x gives R = 0.85)
+    min  R = 1/2 * Vol / Vol_0 + 1/2 * ES99 / ES99_0      s.t.  mean leverage >= lev_min (0.8 in the study)
 
-Anti-overfitting selection:
-    1. Tier 1: constraints must hold in BOTH halves of the in-sample window; objective = max(R_half1, R_half2).
-       Tier 2 (only if tier 1 is empty): constraints on the whole in-sample window; objective = R_IS.
+The exposure budget is the only constraint: without it the optimum is "hold nothing". Because Vol and ES99 are
+positively homogeneous, the yardstick for any overlay is the static portfolio with the SAME mean leverage
+(static_match); timing adds value only if the overlay's risk is below that static portfolio's.
+
+Anti-overfitting selection (select_risk_rule):
+    1. Tier 1: the budget must hold in BOTH halves of the in-sample window; objective = max(R_half1, R_half2).
+       Tier 2 (only if tier 1 is empty): budget on the whole in-sample window; objective = R_IS.
        Tier 3 (nothing feasible): m = 1, i.e. stay with the baseline.
     2. Plateau rule: a cell's objective is the mean over its +-1-step grid neighbours, and at least half of
        the neighbours must be feasible. A lone lucky cell cannot be selected.
@@ -267,36 +269,6 @@ def _neighbour_mean(g: pd.DataFrame, values: np.ndarray) -> np.ndarray:
     return out
 
 
-def select_rule(g: pd.DataFrame, is_win: str = 'IS', halves: tuple[str, str] = ('IS1', 'IS2'),
-                kappa: float = 0.85, nb_min: float = 0.5) -> tuple[pd.Series | None, int, pd.DataFrame]:
-    """Applies the tiered, plateau-smoothed selection. Returns (chosen row or None, tier, annotated table)."""
-    g = g.reset_index(drop=True).copy()
-
-    def feasible(wins):
-        # Return floor: kappa * base return when the baseline made money; otherwise no worse than the baseline
-        # (a ratio to a negative or ~0 base return flips sign / explodes).
-        f = np.ones(len(g), bool)
-        for w_ in wins:
-            r0 = g[f'{w_} base_ret'].to_numpy()
-            floor = np.where(r0 > 0, kappa * r0, r0)
-            f &= (g[f'{w_} dSR'] >= 0).to_numpy() & (g[f'{w_} ret'].to_numpy() >= floor)
-        return f
-
-    for tier, wins, obj in [
-        (1, halves, g[[f'{h} R' for h in halves]].max(axis=1).to_numpy()),
-        (2, (is_win,), g[f'{is_win} R'].to_numpy()),
-    ]:
-        f = feasible(wins)
-        g['feasible'] = f
-        g['nb feasible'] = _neighbour_mean(g, f.astype(float))
-        g['objective'] = obj
-        g['nb objective'] = _neighbour_mean(g, obj)
-        ok = g[g['feasible'] & (g['nb feasible'] >= nb_min)]
-        if len(ok):
-            return ok.loc[ok['nb objective'].idxmin()], tier, g
-    return None, 3, g
-
-
 # ==============================================================================
 # Walk-forward
 # ==============================================================================
@@ -317,14 +289,13 @@ def _year_slice(g: pd.DataFrame, y: int) -> pd.DataFrame:
 
 
 def walk_forward(base: dict, families: dict[str, pd.Series], train_start: str, first_year: int,
-                 last_year: int | None = None, kappa: float = 0.85, select=None, **kw) -> dict:
+                 last_year: int | None = None, lev_min: float = 0.8, select=None, **kw) -> dict:
     """Expanding-window re-selection every January; parameters chosen on data up to Dec 31 of the prior year.
 
-    `select(g) -> (row, tier, table)` defaults to select_rule(g, kappa=kappa); pass e.g.
-    `lambda g: select_risk_rule(g, lev_min=0.8)` for the risk-only objective.
+    `select(g) -> (row, tier, table)` defaults to select_risk_rule(g, lev_min=lev_min).
     Returns {'mult': Series (stitched from the per-year selections), 'log': DataFrame of choices}.
     """
-    select = select or (lambda g_: select_rule(g_, kappa=kappa))
+    select = select or (lambda g_: select_risk_rule(g_, lev_min=lev_min))
     idx = base['w'].index
     last_year = last_year or idx[-1].year
     years = list(range(first_year, last_year + 1))
@@ -359,68 +330,6 @@ def describe_rule(row) -> str:
     return f'{row["family"]}: cut from z>{z0:+g}, {sl:g}/SD, floor {fl:g} (reached at z={full:+.2f}){rec}'
 
 
-def risk_table(runs: dict[str, dict], start=None, end=None, base_key: str | None = None) -> pd.DataFrame:
-    """ov.perf_metrics on net P&L plus turnover and the objective R relative to `base_key`."""
-    rows = {}
-    for k, v in runs.items():
-        r = v['pnl'].loc[start:end]
-        m = v.get('mult')
-        rows[k] = ov.perf_metrics(r, mult=m if isinstance(m, pd.Series) else None)
-        if 'turnover' in v:
-            rows[k]['Turnover (x/yr)'] = v['turnover'].loc[start:end].mean() * ANN
-    t = pd.DataFrame(rows).T
-    if base_key is not None:
-        b = t.loc[base_key]
-        t['Vol / base'] = t['AnnVol (%)'] / b['AnnVol (%)']
-        t['ES99 / base'] = t['ES99 (%)'] / b['ES99 (%)']
-        t['R'] = 0.5 * t['Vol / base'] + 0.5 * t['ES99 / base']
-        t['Ret / base'] = t['AnnRet (%)'] / b['AnnRet (%)']
-    return t
-
-
-def frontier(g: pd.DataFrame, kappas=(0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0), oos: str = 'OOS') -> pd.DataFrame:
-    """Re-runs the selection for several return-retention floors kappa: the risk-reduction / return trade-off."""
-    rows = {}
-    for k in kappas:
-        row, tier, _ = select_rule(g, kappa=k)
-        if row is None:
-            continue
-        rows[k] = {'tier': tier, 'family': row['family'], **{p: row[p] for p in PARAMS},
-                   'IS R': row['IS R'], 'IS ret_ratio': row['IS ret_ratio'], 'IS dSR': row['IS dSR'],
-                   f'{oos} R': row[f'{oos} R'], f'{oos} ret_ratio': row[f'{oos} ret_ratio'],
-                   f'{oos} dSR': row[f'{oos} dSR'], f'{oos} lev': row[f'{oos} lev']}
-    return pd.DataFrame(rows).T.rename_axis('kappa')
-
-
-def plot_frontier(fr: dict[str, pd.DataFrame], oos: str = 'OOS', title: str = '', save_path=None):
-    """Risk score R vs. return retention, IS and OOS, one line per strategy group; dashed = constant leverage."""
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5), dpi=120, sharey=True)
-    for ax, w_ in zip(axes, ['IS', oos]):
-        xs = np.linspace(0.4, 1.3, 10)
-        ax.plot(xs, xs, color='gray', ls='--', lw=1, label='Constant leverage (R = Ret ratio)')
-        for i, (k, f) in enumerate(fr.items()):
-            if f.empty:
-                continue
-            ax.plot(f[f'{w_} ret_ratio'].astype(float), f[f'{w_} R'].astype(float), marker='o',
-                    color=ov.PALETTE[i], label=k)
-            for kap, r in f.iterrows():
-                ax.annotate(f'{kap:g}', (float(r[f'{w_} ret_ratio']), float(r[f'{w_} R'])), fontsize=7,
-                            xytext=(3, 3), textcoords='offset points', color=ov.PALETTE[i])
-        ax.axhline(1, color='black', lw=0.7)
-        ax.axvline(1, color='black', lw=0.7)
-        ax.set_xlabel('Return retained (AnnRet / baseline AnnRet)')
-        ax.set_title(f'{w_}: lower-right is better', fontweight='bold')
-        ax.grid(True, ls='--', alpha=0.35)
-    axes[0].set_ylabel('Risk score R = ½ Vol ratio + ½ ES99 ratio')
-    axes[0].legend(fontsize=8)
-    fig.suptitle(title, fontweight='bold')
-    plt.tight_layout()
-    if save_path:
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-    plt.show()
-    return fig
-
-
 # ==============================================================================
 # Risk-only objective: smoother curve, lower Vol and ES99, return / Sharpe ignored
 # ==============================================================================
@@ -434,7 +343,7 @@ def plot_frontier(fr: dict[str, pd.DataFrame], oos: str = 'OOS', title: str = ''
 
 def select_risk_rule(g: pd.DataFrame, lev_min: float, is_win: str = 'IS', halves: tuple[str, str] = ('IS1', 'IS2'),
                      nb_min: float = 0.5) -> tuple[pd.Series | None, int, pd.DataFrame]:
-    """Tiered, plateau-smoothed selection for the risk-only objective (same tiers as select_rule).
+    """Tiered, plateau-smoothed selection for the risk-only objective.
 
     Tier 1: mean leverage >= lev_min in both IS halves, objective = worse half's R.
     Tier 2: mean leverage >= lev_min on the whole IS window, objective = R_IS.  Tier 3: none -> baseline.
