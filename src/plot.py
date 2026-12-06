@@ -151,8 +151,6 @@ def plot_scatter_ols(
 
 
 import matplotlib.gridspec as gridspec
-import matplotlib.pyplot as plt
-import pandas as pd
 
 
 def plot_twin_ts_scatter(

@@ -248,3 +248,86 @@ def verdict(row: pd.Series, level: float = 0.05) -> str:
     flags.append('IND ✓' if row['Christoffersen ind p'] >= level else 'IND ✗')
     flags.append('ES ✓' if (row['AS Z2'] >= -0.70 and (np.isnan(row['McNeil-Frey p']) or row['McNeil-Frey p'] >= level)) else 'ES ✗')
     return ' '.join(flags)
+
+# Static estimators for loss samples. Here confidence=0.99 means a 1% tail.
+def var_es_normal(loss, confidence):
+    mu, sd = np.mean(loss), np.std(loss, ddof=1)
+    z = stats.norm.ppf(confidence)
+    return mu + sd * z, mu + sd * stats.norm.pdf(z) / (1 - confidence)
+
+
+def var_es_t(loss, confidence, fit=None):
+    nu, loc, scale = stats.t.fit(loss) if fit is None else fit
+    q = stats.t.ppf(confidence, nu)
+    es = stats.t.pdf(q, nu) * (nu + q*q) / ((1 - confidence) * (nu - 1))
+    return loc + scale*q, loc + scale*es
+
+
+def var_es_hs(loss, confidence):
+    var = np.quantile(loss, confidence)
+    return var, np.mean(loss[loss >= var])
+
+
+def hill(loss, k):
+    ordered = np.sort(loss)[::-1]
+    return np.log(ordered[:k]).mean() - np.log(ordered[k])
+
+
+def stationary_bootstrap_idx(n, B, avg_block, rng):
+    jump = rng.random((B, n)) < 1.0 / avg_block
+    start = rng.integers(0, n, (B, n))
+    idx = np.empty((B, n), dtype=np.int32)
+    idx[:, 0] = start[:, 0]
+    for t in range(1, n):
+        idx[:, t] = np.where(jump[:, t], start[:, t], (idx[:, t-1] + 1) % n)
+    return idx
+
+
+def bootstrap_var_es(loss, levels, B, avg_block, rng, chunk=None):
+    """One batch preserves the weekly RNG sequence. Daily studies use smaller chunks."""
+    chunk = B if chunk is None else chunk
+    draws = {a: ([], []) for a in levels}
+    for offset in range(0, B, chunk):
+        sample = loss[stationary_bootstrap_idx(len(loss), min(chunk, B-offset), avg_block, rng)]
+        for a in levels:
+            var = np.quantile(sample, a, axis=1)
+            mask = sample >= var[:, None]
+            draws[a][0].append(var)
+            draws[a][1].append((sample * mask).sum(axis=1) / mask.sum(axis=1))
+    return {a: (np.concatenate(v), np.concatenate(e)) for a, (v, e) in draws.items()}
+
+
+def gpd_fit(loss, q_u):
+    threshold = np.quantile(loss, q_u)
+    excess = loss[loss > threshold] - threshold
+    xi, _, beta = stats.genpareto.fit(excess, floc=0)
+    return dict(u=threshold, xi=xi, beta=beta, Nu=len(excess), n=len(loss))
+
+
+def var_es_pot(loss, confidence, q_u=None, fit=None):
+    fit = gpd_fit(loss, q_u) if fit is None else fit
+    u, xi, beta = fit["u"], fit["xi"], fit["beta"]
+    ratio = fit["n"] / fit["Nu"] * (1 - confidence)
+    var = u - beta*np.log(ratio) if abs(xi) < 1e-8 else u + beta/xi * (ratio**(-xi) - 1)
+    es = (var + beta - xi*u) / (1 - xi) if xi < 1 else np.nan
+    return var, es
+
+
+TAIL_METHODS = ("Normal", "Student-t", "Historical", "Block bootstrap", "POT-GPD (EVT)")
+
+
+def rolling_loss_forecasts(loss, levels, window, refit, replications, avg_block, threshold, rng):
+    """Forecast losses from the preceding window and hold until the next refit."""
+    n = len(loss) - window
+    var, es = ({m: {a: np.empty(n) for a in levels} for m in TAIL_METHODS} for _ in range(2))
+    for j in range(0, n, refit):
+        train = loss[j:j+window]
+        fitted_t, fitted_gpd = stats.t.fit(train), gpd_fit(train, threshold)
+        draws = bootstrap_var_es(train, levels, replications, avg_block, rng)
+        for a in levels:
+            estimates = (var_es_normal(train, a), var_es_t(train, a, fitted_t), var_es_hs(train, a),
+                         tuple(x.mean() for x in draws[a]), var_es_pot(train, a, fit=fitted_gpd))
+            for method, (v, e) in zip(TAIL_METHODS, estimates):
+                var[method][a][j:j+refit] = v
+                es[method][a][j:j+refit] = e
+    return var, es

@@ -26,12 +26,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from backtest import realised_risk, annualized
 import overlay_opt as oo
 
 OUT = HERE / 'group'
 FIG = OUT / 'figures'
 FIG.mkdir(parents=True, exist_ok=True)
-FULL, OOS = '2004-10-01', '2015-01-01'
+FULL, OOS = oo.FULL_START, oo.OOS_START
 GROUPS = ['S1', 'S2', 'S1S2']
 
 # group-deck palette (fx_carry_trade.tex): S0 = navy like their baseline, S2 = emerald, S1 = crimson
@@ -51,26 +52,25 @@ for line in (HERE / 'numbers.tex').read_text(encoding='utf-8').splitlines():
 # ------------------------------------------------------------------------------------------------
 base = oo.build_benchmark_baseline()
 fam = oo.risk_signal_families(base)
-mult = {g: oo.make_mult(fam[g][NUM[f'{g}-family']], {k: float(NUM[f'{g}-{k}']) for k in ['z0', 'slope', 'floor', 'hl']})
-        for g in GROUPS}
-runs = {'S0': oo.net_overlay(base, None), **{g: oo.net_overlay(base, mult[g]) for g in GROUPS}}
+grids = {g: oo.evaluate_group(base, fam[g], oo.RISK_WINDOWS) for g in GROUPS}
+picks, selected = oo.selected_runs(base, fam, grids)
+mult = {g: run['mult'] for g, run in selected.items()}
+runs = {'S0': oo.net_overlay(base, None), **selected}
 runs['Static'] = oo.static_match(base, mult['S2'], OOS)
 static_full = oo.static_match(base, mult['S2'], FULL)
 
 
 def stats(r):
     r = r.dropna()
-    eq = (1 + r).cumprod()
-    q = r.quantile(0.01)
+    risk = realised_risk(r)
     rv = r.rolling(63).std() * np.sqrt(252) * 100
-    return {'vol': r.std() * np.sqrt(252) * 100, 'es': -r[r <= q].mean() * 100,
-            'dd': (eq / eq.cummax() - 1).min() * 100, 'wm': ((1 + r).resample('ME').prod() - 1).min() * 100,
-            'rng': rv.quantile(0.95) - rv.quantile(0.05), 'vov': rv.std() / rv.mean()}
+    return {'vol': risk['AnnVol (%)'], 'es': risk['ES99 (%)'], 'dd': risk['MaxDD (%)'],
+            'wm': risk['Worst month (%)'], 'rng': rv.quantile(0.95) - rv.quantile(0.05),
+            'vov': rv.std() / rv.mean()}
 
 
 def sharpe(r, start=OOS):
-    x = r.loc[start:].dropna()
-    return x.mean() / x.std() * np.sqrt(252)
+    return annualized(r.loc[start:])[2]
 
 
 def episode(r, a, b):
@@ -101,7 +101,7 @@ plt.rcParams.update({
 x = np.linspace(-2, 6, 400)
 fig, ax = plt.subplots(figsize=(5.4, 3.3), dpi=220)
 for g, name in [('S1', 'S1: RR change'), ('S2', 'S2: VIX spike')]:
-    z0, k, fl = (float(NUM[f'{g}-{p}']) for p in ['z0', 'slope', 'floor'])
+    z0, k, fl = (picks[g][p] for p in ['z0', 'slope', 'floor'])
     ax.plot(x, np.clip(1 - k * np.clip(x - z0, 0, None), fl, 1), color=C[g], lw=2.8,
             label=name)
 ax.set_title('Selected De-Leveraging Rules')

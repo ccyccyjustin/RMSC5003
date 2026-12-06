@@ -7,7 +7,7 @@ def ewm_cov(
     span: int = 120,
     min_periods: int = 60,
     max_missing: int = 22,
-) -> np.ndarray:
+) -> pd.DataFrame:
     """Computes a strictly point-in-time pairwise EWMA covariance tensor of shape (T, N, N).
 
     Parameters
@@ -21,8 +21,8 @@ def ewm_cov(
 
     Returns
     -------
-    np.ndarray
-        Causal covariance tensor of shape (T, N, N).
+    pd.DataFrame
+        Rows indexed by (date, asset), one column per asset.
     """
     cov_df = df.ewm(span=span, min_periods=min_periods).cov()
     check_live = df.notna().rolling(window=max_missing, min_periods=1).max().to_numpy(dtype=bool)

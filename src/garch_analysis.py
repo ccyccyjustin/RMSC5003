@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import matplotlib.pyplot as plt
-import matplotlib.ticker as mtick
 import numpy as np
 import pandas as pd
 import seaborn as sns
 
+from backtest import BT_CFG, annualized, wealth_index
 import garch_risk as gr
 import var_backtest as vb
 
@@ -42,15 +42,14 @@ def _despine(ax) -> None:
 
 def _performance(pnl: pd.Series) -> dict[str, float]:
     r = pnl.dropna()
-    equity = np.exp(r.cumsum())
+    ret, vol, sharpe = annualized(r)
+    equity = wealth_index(r, "log")
     drawdown = equity / equity.cummax() - 1.0
     return {
         "Observations": float(len(r)),
-        "Annualized return (%)": float(r.mean() * gr.TRADING_DAYS * 100.0),
-        "Annualized volatility (%)": float(
-            r.std(ddof=1) * np.sqrt(gr.TRADING_DAYS) * 100.0
-        ),
-        "Sharpe": float(r.mean() / r.std(ddof=1) * np.sqrt(gr.TRADING_DAYS)),
+        "Annualized return (%)": ret * 100,
+        "Annualized volatility (%)": vol * 100,
+        "Sharpe": sharpe,
         "Max drawdown (%)": float(drawdown.min() * 100.0),
         "Skewness": float(r.skew()),
         "Excess kurtosis": float(r.kurt()),
@@ -217,6 +216,8 @@ def run_full_analysis(
     output_dir: str | Path = ROOT / "output" / "garch_dcc",
     *,
     data_dir: str | Path = ROOT / "data",
+    model_candidates: tuple[str, ...] = ("GARCH", "GJR"),
+    benchmark_source: str = "research",
     n_sims_latest: int = 15000,
     n_sims_backtest: int = 2500,
     n_sims_10d: int = 1200,
@@ -227,19 +228,21 @@ def run_full_analysis(
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    benchmark = gr.build_benchmark_data(data_dir=data_dir)
-    baseline_metrics = _performance(benchmark.pnl.loc["1989-01-30":])
+    benchmark = gr.build_benchmark_data(data_dir=data_dir, source=benchmark_source)
+    baseline_metrics = _performance(benchmark.pnl.loc[BT_CFG["START_DATE"]:])
 
     latest = gr.latest_dynamic_risk(
         benchmark,
         n_sims=n_sims_latest,
         seed=seed,
+        model_candidates=model_candidates,
     )
     forecasts, details = gr.run_dynamic_backtest(
         benchmark,
         n_sims=n_sims_backtest,
         ten_day_n_sims=n_sims_10d,
         seed=seed,
+        model_candidates=model_candidates,
     )
     comparison = gr.build_model_comparison_backtest(benchmark, forecasts)
     ten_day = details["ten_day"]
@@ -281,6 +284,8 @@ def run_full_analysis(
             }
 
     summary = {
+        "benchmark_source": benchmark_source,
+        "model_candidates": list(model_candidates),
         "baseline_metrics": baseline_metrics,
         "latest_risk": latest.summary.to_dict(orient="records"),
         "dcc": dcc_payload,
