@@ -272,7 +272,7 @@ def compute_exante_factor_sensitivity(
 
 
 
-def plot_risk_contribution(risk_con, risk_sens, top_n=None):
+def plot_risk_contribution(risk_con, risk_sens, top_n=None, save_path='../output/rc_fac_1_visualization.png'):
     risk_con = risk_con.dropna(axis=1, how='all')
     n_facs = risk_con.shape[1]
     order_rc = risk_con.fillna(0).mean().sort_values(ascending=False).index.tolist()
@@ -394,7 +394,8 @@ def plot_risk_contribution(risk_con, risk_sens, top_n=None):
     fig.suptitle('Ex-Ante Factor Risk Shares & Directional PnL Sensitivity',
                  fontsize=13.8, fontweight='bold', y=0.995)
     fig.subplots_adjust(left=0.035, right=0.955, top=0.955, bottom=0.035)
-    plt.savefig('../output/rc_fac_1_visualization.png', dpi=150, bbox_inches='tight')
+    if save_path is not None:
+        plt.savefig(save_path, dpi=150, bbox_inches='tight')
     plt.show()
 
 

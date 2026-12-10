@@ -28,11 +28,11 @@ FIG, TAB = HERE / 'figures', HERE / 'tables'
 FIG.mkdir(exist_ok=True)
 TAB.mkdir(exist_ok=True)
 
-FULL, IS_END, OOS, WF = '2004-10-01', '2014-12-31', '2015-01-01', '2010-01-01'
-WINDOWS = {'IS': (FULL, IS_END), 'IS1': (FULL, '2009-12-31'), 'IS2': ('2010-01-01', IS_END), 'OOS': (OOS, None)}
+FULL, IS_END, OOS, WF = oo.FULL_START, oo.IS_END, oo.OOS_START, '2010-01-01'
+WINDOWS = oo.RISK_WINDOWS
 PERIODS = {'2004--09': (FULL, '2009-12-31'), '2010--14': ('2010-01-01', IS_END),
            '2015--20': (OOS, '2020-12-31'), '2021--26': ('2021-01-01', None)}
-L_MIN = 0.8
+L_MIN = oo.MIN_LEVERAGE
 GROUPS = ['S1', 'S2', 'S1S2']
 EXTRA = ['S1S2+Vol', 'Placebo']
 
@@ -76,11 +76,8 @@ base = oo.build_benchmark_baseline()
 S0 = oo.net_overlay(base, None)
 fam = oo.risk_signal_families(base)
 G = {g: oo.evaluate_group(base, fam[g], WINDOWS) for g in GROUPS + EXTRA}
-picks, runs = {}, {'S0': S0}
-for g in GROUPS + EXTRA:
-    row, tier, _ = oo.select_risk_rule(G[g], lev_min=L_MIN)
-    picks[g] = row
-    runs[g] = oo.net_overlay(base, oo.make_mult(fam[g][row['family']], row))
+picks, selected = oo.selected_runs(base, fam, G, L_MIN)
+runs = {'S0': S0, **selected}
 runs['Static'] = oo.static_match(base, runs['S2']['mult'], OOS)          # same mean leverage as S2, OOS
 static_full = oo.static_match(base, runs['S2']['mult'], FULL)
 

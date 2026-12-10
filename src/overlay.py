@@ -18,10 +18,10 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-import strategy as st
-import volatility as vol
+from benchmark import BT, build_benchmark_baseline
+from backtest import annualized, empirical_tail, portfolio_pnl as execute_pnl, wealth_index
+from fx_data import RESEARCH_DIR as DATA_DIR, read_panel as _read
 
-DATA_DIR = Path(__file__).resolve().parent.parent / 'data' / 'research'
 ANN = 252.0
 _PD_VER = tuple(int(x) for x in pd.__version__.split('.')[:2])
 M_FREQ = 'ME' if _PD_VER >= (2, 2) else 'M'
@@ -31,41 +31,10 @@ M_FREQ = 'ME' if _PD_VER >= (2, 2) else 'M'
 # Data
 # ==============================================================================
 
-def _read(name: str, data_dir: Path = DATA_DIR) -> pd.DataFrame:
-    return pd.read_csv(Path(data_dir) / f'{name}.csv', index_col=0, parse_dates=True)
-
-
-def build_baseline(
-    data_dir: Path = DATA_DIR,
-    target_vol: float = 0.10,
-    cov_span: int = 120,
-    min_cov_obs: int = 60,
-) -> dict:
-    """Rebuilds Strategy.ipynb Stage 1 ('1. Baseline All-Pair Carry', 10% ex-ante vol target).
-
-    Returns dict with daily total returns `tot` (CCY/USD legs), baseline weights `w`
-    (set at close t, earn r_{t+1}), baseline `pnl`, and the inputs.
-    """
-    rets_u = _read('rets_u', data_dir)
-    carry = _read('ImpCarry1M_ann', data_dir)
-    secs = list(rets_u.columns)
-
-    delta_d = rets_u.index.to_series().diff().dt.days.fillna(1.0).clip(upper=5.0)
-    carry_ff = carry.ffill(limit=2)
-    carry_ret = carry_ff.shift(1).mul(delta_d / 360.0, axis=0)
-    tot = rets_u + carry_ret
-
-    cov_secs = vol.ewm_cov(rets_u[secs], span=cov_span, min_periods=min_cov_obs)
-
-    carry_sig = st.remove_invalid_signal(carry_ff)
-    carry_sig = carry_sig[rets_u.notna()]
-    carry_sig = carry_sig.rank(pct=True, axis=1)
-    carry_sig = carry_sig.sub(carry_sig.mean(axis=1), axis=0)
-    sig_raw = st.create_pair_returns(carry_sig, base_ccy='USD')
-
-    _, w = st.build_baseline_carry_signal(sig_raw=sig_raw, secs=secs, cov_u=cov_secs, target_vol=target_vol)
-    pnl = portfolio_pnl(w, tot)
-    return {'rets_u': rets_u, 'carry': carry_ff, 'tot': tot, 'w': w, 'pnl': pnl, 'secs': secs}
+def build_baseline(data_dir: Path = DATA_DIR, target_vol=BT["TARGET_VOL"],
+                   cov_span=BT["COV_SPAN"], min_cov_obs=BT["MIN_COV_OBS"]) -> dict:
+    """Historical all-pair rank strategy used in archive/Strategy.ipynb."""
+    return build_benchmark_baseline(data_dir, "ranked_pairs", target_vol, cov_span, min_cov_obs)
 
 
 def align(x: pd.Series | pd.DataFrame, index: pd.DatetimeIndex, limit: int = 3):
@@ -232,7 +201,8 @@ def combine(*mults: pd.Series, how: str = 'product', floor: float = 0.0, cap: fl
 # ==============================================================================
 
 def portfolio_pnl(w: pd.DataFrame, tot: pd.DataFrame) -> pd.Series:
-    return (w.shift(1) * tot[w.columns]).sum(axis=1, min_count=1)
+    """Compatibility entry point for callers passing w and tot by keyword."""
+    return execute_pnl(w, tot)
 
 
 def apply_overlay(w: pd.DataFrame, mult: pd.Series | pd.DataFrame, lag: int = 1) -> pd.DataFrame:
@@ -262,28 +232,31 @@ def perf_metrics(
     w: pd.DataFrame | None = None,
     mult: pd.Series | None = None,
     cost_bps: float = 1.0,
+    gross: pd.Series | None = None,
 ) -> dict:
     """Daily log-return performance & tail-risk metrics (VaR/ES are historical, positive = loss, %)."""
     r = r.dropna()
     if len(r) < 60:
         return {}
-    mu, sd = r.mean() * ANN, r.std(ddof=1) * np.sqrt(ANN)
+    mu, sd, sharpe = annualized(r)
     dn = r[r < 0].std(ddof=1) * np.sqrt(ANN)
-    eq = np.exp(r.cumsum())
+    eq = wealth_index(r, "log")
     mdd = float((eq / eq.cummax() - 1.0).min())
-    q95, q99 = np.quantile(r, 0.05), np.quantile(r, 0.01)
+    var95, es95 = empirical_tail(r, .05)
+    var99, es99 = empirical_tail(r, .01)
     out = {
-        'AnnRet (%)': mu * 100, 'AnnVol (%)': sd * 100, 'Sharpe': mu / sd, 'Sortino': mu / dn,
-        'MaxDD (%)': mdd * 100, 'Calmar': mu / abs(mdd),
+        'AnnRet (%)': mu * 100, 'AnnVol (%)': sd * 100, 'Sharpe': sharpe, 'Sortino': mu / dn,
+        'MaxDD (%)': mdd * 100, 'Calmar': mu / abs(mdd) if mdd else np.nan,
         'Skew': stats.skew(r, bias=False), 'ExKurt': stats.kurtosis(r, bias=False),
         'Worst Wk (%)': r.resample('W-FRI').sum().min() * 100,
         'Worst Mo (%)': r.resample(M_FREQ).sum().min() * 100,
-        'VaR95 (%)': -q95 * 100, 'ES95 (%)': -r[r <= q95].mean() * 100,
-        'VaR99 (%)': -q99 * 100, 'ES99 (%)': -r[r <= q99].mean() * 100,
+        'VaR95 (%)': var95 * 100, 'ES95 (%)': es95 * 100,
+        'VaR99 (%)': var99 * 100, 'ES99 (%)': es99 * 100,
     }
     if w is not None:
         to = turnover(w).reindex(r.index).fillna(0.0)
-        net = r - to * cost_bps * 1e-4
+        cost_basis = r if gross is None else gross.reindex(r.index)
+        net = cost_basis - to * cost_bps * 1e-4
         out['Turnover (x/yr)'] = to.mean() * ANN
         out[f'Sharpe net {cost_bps:g}bp'] = net.mean() / net.std(ddof=1) * np.sqrt(ANN)
     if mult is not None:
@@ -301,7 +274,7 @@ def perf_table(runs: dict[str, dict], start=None, end=None, cost_bps: float = 1.
         mult = v.get('mult')
         if isinstance(mult, pd.DataFrame):
             mult = None
-        rows[k] = perf_metrics(r, v.get('w'), mult, cost_bps=cost_bps)
+        rows[k] = perf_metrics(r, v.get('w'), mult, cost_bps=cost_bps, gross=v.get("gross"))
     return pd.DataFrame(rows).T
 
 
@@ -496,7 +469,7 @@ def plot_overlay_dashboard(
     ax = axes[0, 1]
     for k in keys:
         r = runs[k]['pnl'].loc[start:end].dropna()
-        eq = np.exp(r.cumsum())
+        eq = wealth_index(r, "log")
         dd = (eq / eq.cummax() - 1.0) * 100
         ax.plot(dd, color=col[k], lw=2.0 if k == base_key else 1.2, ls='--' if k == base_key else '-',
                 label=f'{k} (MaxDD={dd.min():.1f}%)')

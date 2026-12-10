@@ -1,7 +1,7 @@
 """Dynamic exchange-rate risk for the BenchmarkStrategy carry portfolio.
 
 The module implements a reproducible pipeline from the two supplied Bloomberg
-workbooks through AR-GARCH/GJR-GARCH calibration, DCC(1,1) joint dependence,
+workbooks through constant-mean GARCH/GJR-GARCH calibration, DCC(1,1) joint dependence,
 Monte Carlo VaR/ES, and an out-of-sample backtest.
 
 Conventions
@@ -16,8 +16,9 @@ Conventions
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from typing import Iterable, Sequence
 
 import numpy as np
 import pandas as pd
@@ -27,176 +28,15 @@ from scipy.optimize import minimize
 from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 
 import var_backtest as vb
-import volatility as vol
+from benchmark import BenchmarkData, build_benchmark_data as _build_benchmark_data
+from fx_data import foreign_minus_usd_carry, load_stitched_sheet, normalize_fx_returns, read_bloomberg_sheet
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_DIR = ROOT / "data"
 TRADING_DAYS = 252.0
-
-
-# ---------------------------------------------------------------------------
-# Bloomberg data and BenchmarkStrategy reconstruction
-# ---------------------------------------------------------------------------
-
-
-def _resolve_file(data_dir: Path, stem: str) -> Path:
-    """Accepts both the clean and Windows-download duplicate file names."""
-    candidates = [data_dir / f"{stem}.xlsx", data_dir / f"{stem}__1_.xlsx"]
-    for path in candidates:
-        if path.exists():
-            return path
-    raise FileNotFoundError(f"Bloomberg workbook not found: {stem}.xlsx in {data_dir}")
-
-
-def read_bloomberg_sheet(path: Path, sheet: str) -> pd.DataFrame:
-    """Reads a wide Bloomberg sheet with ticker row, description row, then dates."""
-    raw = pd.read_excel(path, sheet_name=sheet, header=None)
-    if raw.shape[0] < 3:
-        raise ValueError(f"{path.name}:{sheet} does not contain a two-row header and data")
-
-    columns = [str(value).split()[0] for value in raw.iloc[0, 1:]]
-    frame = raw.iloc[2:, : 1 + len(columns)].copy()
-    frame.index = pd.to_datetime(frame.iloc[:, 0], errors="coerce")
-    frame = frame.loc[frame.index.notna(), frame.columns[1:]]
-    frame.columns = columns
-    frame.index.name = "Date"
-    frame = frame.apply(pd.to_numeric, errors="coerce")
-    return frame[~frame.index.duplicated(keep="last")].sort_index()
-
-
-def load_stitched_sheet(data_dir: str | Path, sheet: str) -> pd.DataFrame:
-    """Loads and stitches the 1986-2006 and 2006-2026 workbooks."""
-    data_dir = Path(data_dir)
-    first = read_bloomberg_sheet(
-        _resolve_file(data_dir, "bloomberg_data_1986_2006"), sheet
-    )
-    second = read_bloomberg_sheet(
-        _resolve_file(data_dir, "bloomberg_data_2006_2026"), sheet
-    )
-    joined = pd.concat([first, second], axis=0, sort=False)
-    joined = joined[~joined.index.duplicated(keep="last")].sort_index()
-    return joined
-
-
-def normalize_fx_returns(
-    spot: pd.DataFrame, direction: Mapping[str, float]
-) -> pd.DataFrame:
-    """Returns positive foreign-currency appreciation versus USD."""
-    missing = set(spot.columns) - set(direction)
-    if missing:
-        raise KeyError(f"Missing quote directions for: {sorted(missing)}")
-    dirs = pd.Series(direction).reindex(spot.columns)
-    return np.log(spot).diff().mul(dirs, axis=1) * -1.0
-
-
-def foreign_minus_usd_carry(
-    spot: pd.DataFrame,
-    forward_points: pd.DataFrame,
-    multiplier: Mapping[str, float] | float,
-    direction: Mapping[str, float],
-    months: int,
-) -> pd.DataFrame:
-    """Converts forward points into annualized foreign-minus-USD log carry."""
-    if months <= 0:
-        raise ValueError("months must be positive")
-    cols = spot.columns
-    fwd = forward_points.reindex(index=spot.index, columns=cols)
-    mult = (
-        pd.Series(multiplier).reindex(cols)
-        if isinstance(multiplier, Mapping)
-        else pd.Series(float(multiplier), index=cols)
-    )
-    outright = spot + fwd.mul(mult, axis=1)
-    dirs = pd.Series(direction).reindex(cols)
-    return np.log(outright / spot).mul(dirs, axis=1) * (12.0 / months)
-
-
-def _apply_delisting_mask(
-    signal: pd.DataFrame, end_dates: Mapping[str, str]
-) -> pd.DataFrame:
-    out = signal.copy()
-    for sec, end_date in end_dates.items():
-        if sec in out.columns:
-            out.loc[out.index > pd.Timestamp(end_date), sec] = np.nan
-    return out
-
-
-@dataclass
-class BenchmarkData:
-    spot: pd.DataFrame
-    rets_u: pd.DataFrame
-    carry: pd.DataFrame
-    total_returns: pd.DataFrame
-    weights: pd.DataFrame
-    pnl: pd.Series
-    cov_secs: pd.DataFrame
-
-
-def build_benchmark_data(
-    data_dir: str | Path = DEFAULT_DATA_DIR,
-    config_path: str | Path = ROOT / "config.yml",
-    start: str = "1986-01-01",
-    end: str | None = None,
-    target_vol: float = 0.10,
-) -> BenchmarkData:
-    """Rebuilds the continuous-carry baseline used by ``BenchmarkStrategy.ipynb``."""
-    import yaml
-    from strategy import norm_pt_vol
-
-    with open(config_path, "r", encoding="utf-8") as stream:
-        cfg = yaml.safe_load(stream)
-
-    mapping_path = Path(data_dir) / "dataset_mapping.csv"
-    mapping = pd.read_csv(mapping_path, index_col=0)
-    forward_rename = {
-        ticker: currency
-        for currency, ticker in mapping.loc["ForwardRate1M"].dropna().items()
-    }
-
-    spot_raw = load_stitched_sheet(data_dir, "Spot")
-    forward_raw = load_stitched_sheet(data_dir, "ForwardRate1M").rename(
-        columns=forward_rename
-    )
-    trading_index = spot_raw.dropna(how="all").loc[start:end].index
-    spot = spot_raw.reindex(trading_index).ffill(limit=2).loc[start:end]
-    forward = forward_raw.reindex(trading_index).ffill(limit=2).loc[start:end]
-
-    rets_u = normalize_fx_returns(spot, cfg["DIRECTION"])
-    carry = foreign_minus_usd_carry(
-        spot,
-        forward,
-        cfg["FR_MULTIPLIER"],
-        cfg["DIRECTION"],
-        months=1,
-    ).ffill(limit=2)
-
-    carry_signal = _apply_delisting_mask(carry, cfg.get("END_DATE", {}))
-    carry_signal = carry_signal.where(rets_u.notna())
-    carry_signal = carry_signal.sub(carry_signal.mean(axis=1), axis=0)
-
-    delta_d = rets_u.index.to_series().diff().dt.days.fillna(1.0).clip(upper=5.0)
-    carry_return = carry.shift(1).mul(delta_d / 360.0, axis=0)
-    total_returns = rets_u + carry_return
-
-    cov_secs = vol.ewm_cov(
-        rets_u,
-        span=cfg["BACKTEST"].get("COV_SPAN", 120),
-        min_periods=cfg["BACKTEST"].get("MIN_COV_OBS", 60),
-    )
-    weights = norm_pt_vol(carry_signal, cov_secs, list(rets_u.columns), target_vol)
-    pnl = (weights.shift(1) * total_returns[weights.columns]).sum(
-        axis=1, min_count=1
-    )
-    return BenchmarkData(
-        spot=spot,
-        rets_u=rets_u,
-        carry=carry,
-        total_returns=total_returns,
-        weights=weights,
-        pnl=pnl.rename("BenchmarkStrategy"),
-        cov_secs=cov_secs,
-    )
+# Keep direct callers of the original workbook adapter reproducible.
+build_benchmark_data = partial(_build_benchmark_data, source="workbook")
 
 
 # ---------------------------------------------------------------------------
@@ -723,6 +563,7 @@ def run_dynamic_backtest(
     seed: int = 2026,
     dcc_window: int = 1500,
     innovation_mode: str = "fhs",
+    model_candidates: Sequence[str] = ("GARCH", "GJR"),
     min_obs: int = 1000,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
     """Runs annual-refit GARCH-DCC MC forecasts with daily variance recursion."""
@@ -758,7 +599,7 @@ def run_dynamic_backtest(
             train = spot_pct.loc[: date - pd.Timedelta(days=1)]
             current_fit = fit_univariate_models(
                 train / 100.0,
-                model_candidates=("GARCH", "GJR"),
+                model_candidates=model_candidates,
                 min_obs=min_obs,
             )
             dcc_sample = current_fit.standardized_residuals.tail(dcc_window)
@@ -822,7 +663,8 @@ def run_dynamic_backtest(
             ]
         )
 
-        if date not in weights.index or not np.isfinite(weights.loc[date]).all():
+        if not np.isfinite(weights.loc[date]).all():
+            sigma2_state = sigma2_next
             continue
         next_dates = spot_pct.index[spot_pct.index.get_loc(date) + 1 :]
         if len(next_dates) == 0:
@@ -924,7 +766,7 @@ def build_model_comparison_backtest(
     end: str | None = None,
 ) -> pd.DataFrame:
     """Backtests MC-GARCH/DCC against historical and EWMA-normal VaR."""
-    pnl = benchmark.pnl.loc[start:end].dropna()
+    pnl = benchmark.pnl.loc[:end].dropna()
     rows: list[dict] = []
     for alpha in (0.05, 0.01):
         level = int(round((1.0 - alpha) * 100))
@@ -936,12 +778,17 @@ def build_model_comparison_backtest(
                 "ES": forecasts[f"ES {level}%"],
             }
         )
-        for model, fc in (
+        models = (
             ("GARCH-DCC Monte Carlo", mc),
             ("Historical simulation", hs),
             ("EWMA normal", parametric),
-        ):
-            result = vb.backtest_one(pnl, fc, alpha, start=start, end=end)
+        )
+        # Warm up forecasts on pre-test observations, then compare on identical dates.
+        common = pnl.loc[start:end].index
+        for _, fc in models:
+            common = common.intersection(fc.dropna().index)
+        for model, fc in models:
+            result = vb.backtest_one(pnl, fc.loc[common], alpha, start=start, end=end)
             rows.append(
                 {
                     "Model": model,
@@ -961,6 +808,7 @@ def latest_dynamic_risk(
     n_sims: int = 20000,
     seed: int = 2026,
     innovation_mode: str = "fhs",
+    model_candidates: Sequence[str] = ("GARCH", "GJR"),
 ) -> LatestRiskResult:
     """Fits through the final observation and forecasts 1-day/10-day risk."""
     selected = (
@@ -971,7 +819,7 @@ def latest_dynamic_risk(
     returns = benchmark.rets_u.loc[fit_start:, selected].dropna(how="any") * 100.0
     fitted = fit_univariate_models(
         returns / 100.0,
-        model_candidates=("GARCH", "GJR"),
+        model_candidates=model_candidates,
         min_obs=1000,
     )
     dcc = fit_dcc(fitted.standardized_residuals)

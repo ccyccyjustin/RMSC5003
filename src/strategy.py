@@ -2,17 +2,18 @@
 
 import numpy as np
 import pandas as pd
-import utils as ut
-import os
+from fx_data import CONFIG as cfg
 from volatility import to_cov_tensor
 
-cfg = ut.load_yml(os.path.dirname(__file__) + '/../config.yml')
 
-def remove_invalid_signal(sig, shift=1):
-    assert shift > 0
+def remove_invalid_signal(sig, shift=1, end_dates=None):
+    if shift < 0:
+        raise ValueError("The holding-date offset must be non-negative")
     sig_clean = sig.copy()
     pred_dates = pd.Series(sig.index, index=sig.index).shift(-shift)
-    for sec, sec_end in cfg['END_DATE'].items():
+    for sec, sec_end in (cfg['END_DATE'] if end_dates is None else end_dates).items():
+        if sec not in sig.columns:
+            continue
         pred_delisted = pred_dates > pd.Timestamp(sec_end)
         sig_clean.loc[pred_delisted, sec] = np.nan
     return sig_clean
@@ -180,7 +181,7 @@ def build_baseline_carry_signal(
     cov_u: pd.DataFrame | np.ndarray | None = None,
     target_vol: float | None = None,
     base_ccy: str = 'USD',
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+) -> pd.DataFrame:
     """Cross-sectional rank-demeaned all-pair FX carry signal with disabled-asset handling."""
     l1 = sig_raw.abs().sum(min_count=1, axis=1)
     sig_pair = sig_raw.div(l1, axis=0)
@@ -213,14 +214,14 @@ def rolling_mvo(
     secs_list : list[str]
         Non-USD currency tickers.
     win : int, default 780
-        Trailing window (trading days) over which `cov_secs_df` is averaged (use 1 for daily cov_secs).
+        History window for the minimum covariance observation check; the solve uses the current EWMA matrix.
     mu_win : int | None, default None
         Trailing window for averaging carry forecast (defaults to `win`; use 1 for today's carry).
     min_cov_days : int, default 1
         Minimum valid `cov_secs` days inside `win` required for a currency to be active
         (note `cov_secs` already enforces `MIN_COV_OBS = 60`).
-    shrink_gamma : float, default 1e-4
-        Symmetric base-currency-invariant L2 shrinkage coefficient on Q = I + 11^T (0.0 = pure tangency).
+    shrink_off_diag : float, default 0.0
+        Weight on the independent-currency covariance target (0.0 uses the empirical covariance).
     ann_factor : float, default 252.0
         Trading days per year to annualize daily `cov_secs`.
     tradable_df : DataFrame | None

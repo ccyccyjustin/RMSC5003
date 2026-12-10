@@ -1,27 +1,28 @@
 import numpy as np
 import pandas as pd
-import os
-import utils as ut
+from pathlib import Path
+from fx_data import CONFIG as cfg, DATA_DIR, stitch_sheets, wide_sheet, workbook_path
 import pandas_market_calendars as mcal
 import plot
 
-cfg = ut.load_yml(os.path.dirname(__file__) + '/../config.yml')
 
 CAL = mcal.get_calendar(cfg['CALENDAR']['EXCHANGE'])
 TRADING_DAYS = CAL.valid_days(
     start_date=cfg['CALENDAR']['START_DATE'], end_date=cfg['CALENDAR']['END_DATE']
 )
-DATASET_MAP = pd.read_csv('../data/dataset_mapping.csv', index_col=0)
+DATASET_MAP = pd.read_csv(DATA_DIR / 'dataset_mapping.csv', index_col=0)
 
-def cache_datasets():
+def cache_datasets(data_dir=DATA_DIR):
+    data_dir = Path(data_dir)
+    (data_dir / "raw").mkdir(parents=True, exist_ok=True)
     df_dict = {}
     years = ['1986_2006', '2006_2026']
-    for i, year in enumerate(years):
-        sheets_dict = pd.read_excel(f'../data/bloomberg_data_{year}.xlsx', sheet_name=None, index_col=0)
+    for year in years:
+        sheets_dict = pd.read_excel(workbook_path(data_dir, f'bloomberg_data_{year}'), sheet_name=None, index_col=0)
         for name, df in sheets_dict.items():
             is_wide_format = 'date' in df.index[0].lower()
             if is_wide_format:
-                df = df.iloc[1:]
+                df = wide_sheet(df)
             else:
                 df = df.reset_index()
                 cols = df.columns
@@ -37,9 +38,9 @@ def cache_datasets():
             if name not in df_dict:
                 df_dict[name] = df
             else:
-                df_dict[name] = df_dict[name].combine_first(df)
-            if i == len(years) - 1:
-                df_dict[name].to_csv(f'../data/raw/{name}.csv')
+                df_dict[name] = stitch_sheets(df_dict[name], df, "first_valid")
+    for name, frame in df_dict.items():
+        frame.to_csv(data_dir / "raw" / f"{name}.csv")
 
 
 def reindex_df(df):
@@ -86,9 +87,11 @@ def ffill_by_sec(df, ffill_limit_by_sec):
     return df
 
 
-def clean_datasets(filenames):
+def clean_datasets(filenames, data_dir=DATA_DIR):
+    data_dir = Path(data_dir)
+    (data_dir / 'processed').mkdir(parents=True, exist_ok=True)
     for f in filenames:
-        df = pd.read_csv(f'../data/raw/{f}.csv', index_col=0)
+        df = pd.read_csv(data_dir / 'raw' / f'{f}.csv', index_col=0)
         df = reindex_df(df)
         if f == 'USDSpot':
             continue
@@ -104,7 +107,7 @@ def clean_datasets(filenames):
         if f == 'Spot':
             for sec, sec_end in cfg['END_DATE'].items():
                 df.loc[df.index > pd.Timestamp(sec_end), sec] = np.nan
-        df.to_csv(f'../data/processed/{f}.csv')
+        df.to_csv(data_dir / 'processed' / f'{f}.csv')
 
 
 def freq_check(df, **kwargs):
@@ -115,7 +118,6 @@ def freq_check(df, **kwargs):
 
 
 if __name__ == '__main__':
-    from pathlib import Path
     cache_datasets()
-    filenames = list(DATASET_MAP.index)
+    filenames = [*DATASET_MAP.index, 'Liquidity']
     clean_datasets(filenames)

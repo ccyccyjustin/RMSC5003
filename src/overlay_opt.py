@@ -32,10 +32,15 @@ import numpy as np
 import pandas as pd
 
 import overlay as ov
-import strategy as st
-import volatility as vol
+from benchmark import build_benchmark_baseline
+from backtest import empirical_tail
 
 ANN = 252.0
+
+FULL_START, IS_END, OOS_START = "2004-10-01", "2014-12-31", "2015-01-01"
+RISK_WINDOWS = {"IS": (FULL_START, IS_END), "IS1": (FULL_START, "2009-12-31"),
+                "IS2": ("2010-01-01", IS_END), "OOS": (OOS_START, None)}
+MIN_LEVERAGE = 0.8
 
 GRID = {
     'z0': [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0],   # score at which de-leveraging starts (SD units)
@@ -49,42 +54,6 @@ PARAMS = list(GRID)
 # ==============================================================================
 # Baseline (BenchmarkStrategy.ipynb)
 # ==============================================================================
-
-def build_benchmark_baseline(
-    data_dir: Path = ov.DATA_DIR,
-    variant: str = 'demeaned',
-    target_vol: float = 0.10,
-    cov_span: int = 120,
-    min_cov_obs: int = 60,
-    mvo_win: int = 780,
-    mvo_shrink: float = 0.33,
-) -> dict:
-    """Rebuilds the BenchmarkStrategy.ipynb strategies.
-
-    variant='demeaned' : '0. Baseline Demeaned Carry' (raw carry minus cross-sectional mean, 10% vol)
-    variant='mvo'      : '2: MVO 780D (shrink=0.33)' (rolling 780D MVO on carry wrt USD, 10% vol)
-    """
-    rets_u = ov._read('rets_u', data_dir)
-    carry = ov._read('ImpCarry1M_ann', data_dir)
-    secs = list(rets_u.columns)
-
-    delta_d = rets_u.index.to_series().diff().dt.days.fillna(1.0).clip(upper=5.0)
-    carry_ff = carry.ffill(limit=2)
-    tot = rets_u + carry_ff.shift(1).mul(delta_d / 360.0, axis=0)
-    cov_secs = vol.ewm_cov(rets_u[secs], span=cov_span, min_periods=min_cov_obs)
-
-    carry_clean = st.remove_invalid_signal(carry_ff)[rets_u.notna()]
-    if variant == 'demeaned':
-        w_raw = carry_clean.sub(carry_clean.mean(axis=1), axis=0)
-    elif variant == 'mvo':
-        tradable = carry_clean.notna() & tot[secs].notna()
-        w_raw = st.rolling_mvo(carry_df=carry_clean, cov_secs_df=cov_secs, secs_list=secs, win=mvo_win, mu_win=1,
-                               shrink_off_diag=mvo_shrink, tradable_df=tradable)
-    else:
-        raise ValueError(f'unknown variant {variant!r}')
-    w = st.norm_pt_vol(w_raw, cov_secs, secs, target_vol)
-    return {'rets_u': rets_u, 'carry': carry_ff, 'tot': tot, 'w': w, 'pnl': ov.portfolio_pnl(w, tot), 'secs': secs}
-
 
 # ==============================================================================
 # Signals and rule
@@ -177,7 +146,9 @@ class _FastEngine:
     def net(self, m: np.ndarray) -> np.ndarray:
         T = len(m)
         ms = np.ones(T)
-        ms[self.lag:] = m[:T - self.lag]                       # multiplier applied to w_t
+        if self.lag < T:
+            applied = m[:T - self.lag]
+            ms[self.lag:] = np.where(np.isnan(applied), 1.0, applied)                       # multiplier applied to w_t
         ms1 = np.r_[1.0, ms[:-1]]                              # ... to w_{t-1}, which earns r_t
         wo = self.W * ms[:, None]
         to = np.r_[0.0, np.abs(np.diff(wo, axis=0)).sum(axis=1)]
@@ -324,6 +295,8 @@ def walk_forward(base: dict, families: dict[str, pd.Series], train_start: str, f
 # ==============================================================================
 
 def describe_rule(row) -> str:
+    if row is None:
+        return "baseline (no feasible overlay)"
     z0, sl, fl, hl = (float(row[p]) for p in PARAMS)
     full = z0 + (1 - fl) / sl
     rec = f', recover with {hl:g}D half-life' if hl else ''
@@ -366,6 +339,22 @@ def select_risk_rule(g: pd.DataFrame, lev_min: float, is_win: str = 'IS', halves
     return None, 3, g
 
 
+def selected_runs(base, families, grids, lev_min=MIN_LEVERAGE):
+    """Select each rule in sample, then execute its multiplier on the gross baseline."""
+    picks, runs = {}, {}
+    for group, grid in grids.items():
+        row, tier, _ = select_risk_rule(grid, lev_min=lev_min)
+        if row is None:
+            multiplier = pd.Series(1.0, index=base["w"].index)
+        else:
+            multiplier = make_mult(families[group][row["family"]], row)
+            row = row.copy()
+            row["tier"] = tier
+        picks[group] = row
+        runs[group] = net_overlay(base, multiplier)
+    return picks, runs
+
+
 def risk_dial(g: pd.DataFrame, lev_mins=(0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.6), oos: str = 'OOS') -> pd.DataFrame:
     """Risk-only selection for several exposure budgets; IS and OOS ratios plus risk per unit of exposure."""
     rows = {}
@@ -387,8 +376,7 @@ def smoothness_metrics(pnl: pd.Series, mult: pd.Series | None = None, roll: int 
     """Level and shape of the risk: Vol, ES99, drawdowns, worst month, and how stable the realised vol is."""
     r = pnl.dropna()
     vol_ = r.std(ddof=1) * np.sqrt(ANN)
-    q = r.quantile(0.01)
-    es = -r[r <= q].mean()
+    _, es = empirical_tail(r, 0.01)
     eq = r.cumsum()
     dd = eq - eq.cummax()
     rv = r.rolling(roll).std() * np.sqrt(ANN)

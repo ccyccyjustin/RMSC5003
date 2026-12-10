@@ -4,3 +4,11 @@ data/processed/
 data/research/
 .ipynb_checkpoints/
 __pycache__/
+
+# Reproducible notebook and report exports
+output/runs/
+output/benchmark/
+output/garch_dcc/
+output/garch_dcc_simple/
+output/carry_var_daily/
+output/carry_var_weekly/

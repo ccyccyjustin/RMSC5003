@@ -1,25 +1,68 @@
 import pandas as pd
 import numpy as np
 from scipy import stats
-import os
-import utils as ut
+from fx_data import CONFIG
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mtick
 import seaborn as sns
 import plot
 
-BT_CFG = ut.load_yml(os.path.dirname(__file__) + '/../config.yml')['BACKTEST']
+BT_CFG = CONFIG['BACKTEST']
+
+
+def portfolio_pnl(weights: pd.DataFrame, total_returns: pd.DataFrame) -> pd.Series:
+    """Close-t leg weights earn t+1 returns. Missing portfolios stay missing."""
+    return (weights.shift(1) * total_returns[weights.columns]).sum(axis=1, min_count=1)
+
+
+def wealth_index(returns, compounding):
+    if compounding == "simple":
+        return (1 + returns).cumprod()
+    if compounding == "log":
+        return np.exp(returns.cumsum())
+    raise ValueError(f"Unknown compounding convention: {compounding}")
+
+
+def annualized(returns, periods=252):
+    """Arithmetic return, sample volatility and Sharpe in decimal units."""
+    mu = float(returns.mean() * periods)
+    sigma = float(returns.std(ddof=1) * np.sqrt(periods))
+    return mu, sigma, mu / sigma if sigma > 1e-12 else np.nan
+
+
+def empirical_tail(returns, alpha):
+    """Interpolated quantile and inclusive tail mean, both expressed as losses."""
+    q = np.quantile(returns, alpha)
+    return -float(q), -float(np.mean(returns[returns <= q]))
+
+
+def realised_risk(returns, *, compounding="simple"):
+    r = returns.dropna()
+    eq = wealth_index(r, compounding)
+    var95, es95 = empirical_tail(r, .05)
+    var99, es99 = empirical_tail(r, .01)
+    if compounding == "simple":
+        weekly = (1 + r).resample("W-FRI").prod() - 1
+        monthly = (1 + r).resample(pd.offsets.MonthEnd()).prod() - 1
+    else:
+        weekly = r.resample("W-FRI").sum()
+        monthly = r.resample(pd.offsets.MonthEnd()).sum()
+    return {"AnnVol (%)": annualized(r)[1] * 100, "MaxDD (%)": (eq / eq.cummax() - 1).min() * 100,
+            "VaR95 (%)": var95 * 100, "ES95 (%)": es95 * 100, "VaR99 (%)": var99 * 100,
+            "ES99 (%)": es99 * 100, "Skew": r.skew(), "ExKurt": r.kurt(), "Worst day (%)": r.min() * 100,
+            "Worst week (%)": weekly.min() * 100, "Worst month (%)": monthly.min() * 100}
+
 
 def evaluate_strategies(
     sig_dict: dict[str, pd.DataFrame],
     rets_df: pd.DataFrame,
-    bt_start: str = '1989-01-30',
+    bt_start: str = BT_CFG['START_DATE'],
     target_vol: float | None = None,
-    vol_span: int = 60,
-    min_vol_obs: int = 20,
+    vol_span: int = BT_CFG['VOL_SPAN'],
+    min_vol_obs: int = BT_CFG['MIN_VOL_OBS'],
     max_lev: float = 3.0,
-    var_win: int = 252,
-    min_var_obs: int = 60,
+    var_win: int = BT_CFG['VAR_WIN'],
+    min_var_obs: int = BT_CFG['MIN_VAR_OBS'],
 ) -> tuple[pd.DataFrame, dict[str, pd.Series], dict[str, dict]]:
     """Evaluates a dictionary of point-in-time signal weight DataFrames against `rets_df`.
 
@@ -31,11 +74,10 @@ def evaluate_strategies(
     rows = []
 
     for name, sig_df in sig_dict.items():
-        raw_pnl = (sig_df.shift(1) * rets_df).sum(axis=1, min_count=1)
+        raw_pnl = portfolio_pnl(sig_df, rets_df.reindex(columns=sig_df.columns))
         if target_vol is not None:
-            pit_v = raw_pnl.ewm(span=vol_span, min_periods=min_vol_obs).std().shift(1) * np.sqrt(252.0)
-            scale = (target_vol / pit_v).clip(upper=max_lev)
-            p_eval = (scale * raw_pnl).loc[bt_start:].dropna()
+            scaled = scale_pnl(raw_pnl, target_vol, vol_span, min_vol_obs, max_lev)
+            p_eval = scaled.loc[bt_start:].dropna()
         else:
             p_eval = raw_pnl.loc[bt_start:].dropna()
 
@@ -53,27 +95,23 @@ def _strategy_metrics(
     r: pd.Series,
     alpha: float = 0.05,
     ann_factor: float = 252.0,
+    min_obs: int = 10,
 ) -> dict[str, float]:
     """Computes annualized performance, drawdown, and tail-risk statistics for a daily PnL series."""
     r_clean = r.dropna()
     n_obs = len(r_clean)
-    if n_obs < 10:
-        return {}
+    if n_obs < min_obs:
+        return {'N_days': n_obs, **dict.fromkeys(('Ann Ret (%)', 'CAGR (%)', 'Ann Vol (%)',
+                'Sharpe', 'Max DD (%)', 'Calmar', '95% VaR (%)', '95% ES (%)', 'Norm 95% ES (%)'), np.nan)}
 
-    ann_ret = float(r_clean.mean() * ann_factor)
-    ann_vol = float(r_clean.std(ddof=1) * np.sqrt(ann_factor))
-    sharpe = (ann_ret / ann_vol) if ann_vol > 1e-12 else np.nan
-
-    eq = (1.0 + r_clean).cumprod()
+    ann_ret, ann_vol, sharpe = annualized(r_clean, ann_factor)
+    eq = wealth_index(r_clean, "simple")
     n_years = n_obs / ann_factor
     cagr = float(eq.iloc[-1] ** (1.0 / n_years) - 1.0) if eq.iloc[-1] > 0 else np.nan
     max_dd = float((eq / eq.cummax() - 1.0).min())
     calmar = (ann_ret / abs(max_dd)) if abs(max_dd) > 1e-12 else np.nan
 
-    q = float(np.quantile(r_clean.values, alpha))
-    var_emp = -q
-    tail = r_clean.values[r_clean.values <= q]
-    es_emp = float(-tail.mean()) if len(tail) > 0 else var_emp
+    var_emp, es_emp = empirical_tail(r_clean, alpha)
     z_alpha = stats.norm.ppf(alpha)
     mu_d, sig_d = float(r_clean.mean()), float(r_clean.std(ddof=1))
     es_norm = float(-mu_d + (stats.norm.pdf(z_alpha) / alpha) * sig_d)
@@ -103,74 +141,40 @@ def _compute_pit_es_series(
     pit_es = np.full(n, np.nan)
     for t in range(min_obs, n):
         win = arr[max(0, t - window) : t]
-        q = np.quantile(win, alpha)
-        pit_var[t] = -q
-        pit_es[t] = -win[win <= q].mean()
+        pit_var[t], pit_es[t] = empirical_tail(win, alpha)
     return (
         pd.Series(pit_var, index=r_clean.index),
         pd.Series(pit_es, index=r_clean.index),
     )
 
 
-def _build_default_summary(
-        returns_dict: dict[str, pd.Series],
-        alpha: float = 0.05,
-        ann_factor: float = 252.0,
-) -> pd.DataFrame:
-    """Builds summary performance and tail-risk metrics from a dictionary of return series."""
-    from scipy import stats
-
-    z_alpha = stats.norm.ppf(1.0 - alpha)
-    rows = []
-    for name, r in returns_dict.items():
-        r = r.dropna()
-        eq = (1.0 + r).cumprod()
-        ann_ret = float(r.mean() * ann_factor)
-        ann_vol = float(r.std(ddof=1) * np.sqrt(ann_factor))
-        sharpe = ann_ret / ann_vol if ann_vol > 0 else np.nan
-        max_dd = float((eq / eq.cummax() - 1.0).min())
-
-        var_emp = -float(np.quantile(r, alpha))
-        es_emp = -float(r[r <= -var_emp].mean())
-        mu_d, sig_d = float(r.mean()), float(r.std(ddof=1))
-        es_norm = -mu_d + (stats.norm.pdf(z_alpha) / alpha) * sig_d
-
-        rows.append({
-            'Strategy': name,
-            'Sharpe': round(sharpe, 3),
-            'Max DD (%)': round(max_dd * 100.0, 2),
-            '95% VaR (%)': round(var_emp * 100.0, 3),
-            '95% ES (%)': round(es_emp * 100.0, 3),
-            'Norm 95% ES (%)': round(es_norm * 100.0, 3),
-        })
-    return pd.DataFrame(rows).set_index('Strategy')
+def scale_pnl(returns, target_vol, vol_span, min_vol_obs, max_lev=None):
+    volatility = returns.ewm(span=vol_span, min_periods=min_vol_obs).std().shift(1) * np.sqrt(252)
+    scale = target_vol / volatility
+    if max_lev is not None:
+        scale = scale.clip(upper=max_lev)
+    return returns * scale
 
 
-def norm_port(returns_dict, target_vol=0.1, vol_span=60, min_vol_obs=20):
-    # TODO:
-    scaled_rets = {}
-    for k, r in returns_dict.items():
-      r_clean = r.dropna()
-      pit_v = r_clean.ewm(
-          span=vol_span, min_periods=min_vol_obs
-      ).std().shift(1) * np.sqrt(252.0)
-      scale = (target_vol / pit_v)
-      scaled_rets[k] = (scale * r_clean).dropna()
-    return scaled_rets
+def norm_port(returns_dict, target_vol=BT_CFG["TARGET_VOL"],
+              vol_span=BT_CFG["VOL_SPAN"], min_vol_obs=BT_CFG["MIN_VOL_OBS"]):
+    # Dashboard scaling uses consecutive valid returns and uncapped leverage.
+    return {name: scale_pnl(r.dropna(), target_vol, vol_span, min_vol_obs).dropna()
+            for name, r in returns_dict.items()}
 
 
 def plot_backtest_dashboard(
     returns_dict: dict[str, pd.Series] | pd.DataFrame,
-    target_vol: float = 0.1,
-    portfolio_vol_kwargs: dict = {},
+    target_vol: float | None = BT_CFG['TARGET_VOL'],
+    portfolio_vol_kwargs: dict | None = None,
     plot_kwargs: list[str | tuple] | None = None,
     bar_keys: list[str] | None = None,
     short_labels: dict[str, str] | list[str] | None = None,
     style_map: dict[str, tuple[str, str, float]] | None = None,
     title: str = 'Strategy Backtest & Tail-Risk Dashboard',
     log_scale: bool = True,
-    es_window: int = 252,
-    es_min_obs: int = 60,
+    es_window: int = BT_CFG["VAR_WIN"],
+    es_min_obs: int = BT_CFG["MIN_VAR_OBS"],
     figsize: tuple[float, float] = (18, 11),
     dpi: int = 150,
     save_path: str | None = None,
@@ -178,18 +182,17 @@ def plot_backtest_dashboard(
 ) -> tuple[plt.Figure, np.ndarray]:
     """Renders a 2x2 backtest dashboard (Cumulative Wealth, Drawdowns, Rolling ES, Tail Risk Bars).
 
-    Accepts either precomputed (`eq_dict`, `res_table`, `pit_es_dict`) or raw `returns_dict`
-    (dict of Series or DataFrame), with optional point-in-time `target_vol` scaling.
+    Set target_vol=None for portfolios already scaled at the holdings level.
     """
     if isinstance(returns_dict, pd.DataFrame):
         returns_dict = {col: returns_dict[col].dropna() for col in returns_dict.columns}
 
     if target_vol is not None:
-        returns_dict = norm_port(returns_dict, target_vol=target_vol, **portfolio_vol_kwargs)
+        returns_dict = norm_port(returns_dict, target_vol=target_vol, **(portfolio_vol_kwargs or {}))
 
-    eq_dict = {k: np.exp(r.cumsum().fillna(0)) for k, r in returns_dict.items()}
+    eq_dict = {k: wealth_index(r, "simple") for k, r in returns_dict.items()}
 
-    res_table = _build_default_summary(returns_dict)
+    res_table = pd.DataFrame({k: _strategy_metrics(r, min_obs=1) for k, r in returns_dict.items()}).T
 
     pit_es_dict = {
             k: _compute_pit_es_series(r, window=es_window, min_obs=es_min_obs)[1]
@@ -305,7 +308,9 @@ def plot_backtest_dashboard(
     ax.set_xticks(x_pos)
     ax.set_xticklabels(tick_labels, fontsize=8.5)
     ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=1))
-    ax.set_ylim(0, max(es_emp) * 1.18)
+    positive_es = [v for v in es_emp if np.isfinite(v) and v > 0]
+    if positive_es:
+        ax.set_ylim(0, max(positive_es) * 1.18)
     ax.set_title('D. Daily Tail Risk: 95% VaR vs. Empirical & Gaussian 95% ES', fontsize=11.5, fontweight='bold')
     ax.set_ylabel('Daily Loss (%)')
     ax.legend(loc='upper left', fontsize=8.5, frameon=True)
@@ -324,10 +329,11 @@ def plot_backtest_dashboard(
 
 def evaluate_pnl_dict(
     pnl_dict: dict[str, pd.Series],
-    bt_start: str = '1989-01-30',
+    bt_start: str = BT_CFG['START_DATE'],
     f_tot_df: pd.DataFrame | None = None,
     beta_dict: dict[str, pd.DataFrame] | None = None,
     facs: list[str] | None = None,
+    correlation_factors: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Computes performance, USD PC1 correlation, and factor variance dispersion for PnL series."""
     rows = []
@@ -342,8 +348,9 @@ def evaluate_pnl_dict(
             'MaxDD (%)': m['Max DD (%)'],
             'Calmar': m['Calmar'],
         }
-        if f_tot_df is not None and 'USD' in f_tot_df.columns:
-            row['Corr(USD_PC1)'] = round(float(p.corr(f_tot_df.loc[p.index, 'USD'])), 4)
+        corr_df = f_tot_df if correlation_factors is None else correlation_factors
+        if corr_df is not None and 'USD' in corr_df:
+            row['Corr(USD_PC1)'] = round(float(p.corr(corr_df['USD'])), 4)
         if f_tot_df is not None and beta_dict is not None and facs is not None and name in beta_dict:
             b = beta_dict[name]
             contrib = (b.shift(1) * f_tot_df[facs]).loc[p.index]
@@ -380,7 +387,7 @@ def compute_subperiod_sharpe(
         for r_name, y0, y1 in regimes:
             sub = s.loc[y0:y1].dropna()
             if len(sub) > 10 and sub.std(ddof=1) > 1e-12:
-                sh = (sub.mean() * 252.0) / (sub.std(ddof=1) * np.sqrt(252.0))
+                sh = annualized(sub)[2]
                 row[r_name] = round(float(sh), 2)
             else:
                 row[r_name] = np.nan
@@ -388,7 +395,7 @@ def compute_subperiod_sharpe(
     return pd.DataFrame(sub_rows).set_index('Strategy')
 
 
-def plot_carry_spot_pnl(carry_pnl, spot_pnl):
+def plot_carry_spot_pnl(carry_pnl, spot_pnl, save_path='../output/factor_pnl_carry_vs_spot.png'):
     fac_tot_pnl = carry_pnl + spot_pnl
     fac_tot_pnl = fac_tot_pnl.dropna(how='all')
     bt_index = fac_tot_pnl.index
@@ -481,7 +488,8 @@ def plot_carry_spot_pnl(carry_pnl, spot_pnl):
     fig.suptitle('Carry Strategy PnL Decomposition',
                  fontsize=13.8, fontweight='bold', y=0.995)
     plt.tight_layout(rect=[0, 0, 1, 0.97])
-    plt.savefig('../output/factor_pnl_carry_vs_spot.png', dpi=150, bbox_inches='tight')
+    if save_path is not None:
+        fig.savefig(save_path, dpi=150, bbox_inches='tight')
     plt.show()
 
 def turnover(sig, win=260):

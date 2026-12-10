@@ -1,6 +1,5 @@
 """Causal decomposition, cross-sectional correlation, and lead-lag analysis"""
 
-from collections.abc import Callable
 import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
 import numpy as np
@@ -11,10 +10,9 @@ from scipy import stats
 import statsmodels.api as sm
 import statsmodels.stats.sandwich_covariance as sw
 from statsmodels.stats.diagnostic import acorr_ljungbox
-from statsmodels.stats.weightstats import DescrStatsW
 from statsmodels.tsa.stattools import acf
 from scipy.stats.mstats import winsorize
-from typing import Any, Mapping, Sequence
+from typing import Sequence
 
 def _apply_clean_style() -> None:
   """Applies consistent publication-ready matplotlib defaults."""
@@ -566,6 +564,8 @@ def panel_ols_driscoll_kraay(
     q_clip: float = 0.00,
     use_correction: str | bool | None = None,
     mask: pd.Series | None = None,
+    add_const: bool = True,
+    use_t: bool | None = None,
 ) -> tuple[sm.regression.linear_model.RegressionResultsWrapper, pd.DataFrame]:
   """Fits 1D time-series or pooled/FE panel OLS with statsmodels Driscoll-Kraay SEs.
 
@@ -602,7 +602,8 @@ def panel_ols_driscoll_kraay(
       raise ValueError(f'Insufficient valid observations ({n_obs}) after standardization.')
 
   X_df = pd.DataFrame(X_arr, columns=x_names)
-  X_df = sm.add_constant(X_df, has_constant='add')
+  if add_const:
+    X_df = sm.add_constant(X_df, has_constant='add')
 
   nlags = _resolve_hac_lags(t_unique, horizon=horizon, maxlags=maxlags, kernel=kernel)
   weights_func = sw.kernel_dict[kernel]
@@ -610,7 +611,7 @@ def panel_ols_driscoll_kraay(
 
   hac_model = sm.OLS(pd.Series(y_arr, name='Y'), X_df)
   hac_res = hac_model.fit(
-      cov_type='hac-groupsum',
+      cov_type='hac-groupsum', use_t=use_t,
       cov_kwds={
           'time': time_codes,  # Required: index of time periods
           'maxlags': nlags,  # Required: maximum number of lags (bandwidth)
@@ -705,7 +706,7 @@ def ts_forward_corr(
     norm_by_asset: bool = True,
     q_clip: float = 0.00,
     mask: pd.Series | None = None,
-) -> [pd.DataFrame, dict]:
+) -> tuple[pd.DataFrame, dict]:
   """Phase-invariant forward correlation between x_{t-lag} and weighted y_{t:t+horizon-1}.
 
   Delegates both individual-series HAC inference and pooled (`ALL`) panel inference
@@ -1014,6 +1015,7 @@ def run_dk_panel(
     entity_fe: bool = False,
     time_fe: bool = False,
     maxlags: int | None = None,
+    *, omit_fe_intercept: bool = False, use_t: bool | None = None,
 ) -> dict:
     '''Thin FE wrapper that delegates all Driscoll-Kraay estimation to stats.panel_ols_driscoll_kraay.'''
     dfs = {'Y': y_df[cols].copy()}
@@ -1052,6 +1054,8 @@ def run_dk_panel(
         y_panel=aligned['Y'],
         x_panel={k: aligned[k] for k in x_dict},
         panel=True,
+        add_const=not (omit_fe_intercept and (entity_fe or time_fe)),
+        use_t=use_t,
         horizon=1,
         maxlags=maxlags,
         kernel='bartlett',
@@ -1075,13 +1079,14 @@ def run_dk_panel(
     return out
 
 
-def run_nw_1d(y_s: pd.Series, x_s: pd.Series, maxlags: int = 4) -> dict:
+def run_nw_1d(y_s: pd.Series, x_s: pd.Series, maxlags: int = 4, *, use_t: bool | None = None) -> dict:
     '''1D Newey-West HAC regression reusing stats.panel_ols_driscoll_kraay(panel=False).'''
     j = pd.concat({'y': y_s, 'x': x_s}, axis=1).dropna()
     ols_res, sum_df = panel_ols_driscoll_kraay(
         y_panel=j['y'],
         x_panel={'X': j['x']},
         panel=False,
+        use_t=use_t,
         horizon=1,
         maxlags=maxlags,
         kernel='bartlett',
