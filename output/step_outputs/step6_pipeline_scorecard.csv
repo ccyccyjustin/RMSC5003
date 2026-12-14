@@ -1,0 +1,9 @@
+Step,Module,Key_Metric,Status
+Step 1,Benchmark Strategy Alignment,"7/7 exact match (AnnRet 2.8897%, Sharpe 0.2838, MDD -59.24%); OOS N=4911",PASS
+Step 2,AR(0/1)-GJR-GARCH-X-Skew-t (9 CCYs),72/72 multi-lag LB/ARCH tests pass (min p=0.0564); dAIC=-1445.4,PASS
+Step 3,"Robust Pairwise CL-DCC(1,1)","a=0.02205, b=0.97217 (a+b<1); 6/6 pairs whitened (min p=0.0700)",PASS
+Step 4,2S Factor-Aligned Dynamic DCC-FHS,"1D/10D VaR99=1.78%/6.16%, ES99=2.38%/8.20%; Euler err<=4.4e-16; repro=0.0",PASS
+Step 5 (1D 95%),Strict OOS 1D Backtest (N=4911),Exc=226/245.6; UC=0.1947 IND=0.1586 CC=0.1597 MF=0.3248 (ONLY 4/4 model),PASS
+Step 5 (1D 99%),Strict OOS 1D Backtest & Basel,Exc=50/49.1; UC=0.8987 IND=0.5386 CC=0.8211 MF=0.5300; 0.00% RED (Max250=6),PASS
+Step 5 (10D),Non-Overlapping 10D Backtest (N=491),95%: UC✓ IND✓ CC✓ ES✓ (21/24.55) | 99%: UC✓ IND✓ CC✓ ES✓ (9/4.91),PASS
+Step 6,4 Currency Crash Stress Analysis,4-Crisis 99% Exc=7 (Clust=0) vs HS250=14 (Clust=1); Avg Resp=2.57x,PASS
